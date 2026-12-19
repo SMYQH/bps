@@ -23,4 +23,7 @@ pub fn client(proxy: &str) -> Result<reqwest::Client> {
     }
     b.build().map_err(|_| "invalid_proxy")
 }
+mod http;
+pub mod protocol;
 pub mod scheduler;
+pub use http::*;

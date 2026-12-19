@@ -115,10 +115,10 @@ BPS_PROXY=http://127.0.0.1:10808 ./bps
 
 服务只允许绑定回环地址，不接受 `0.0.0.0`。本地端点没有 API Key 校验，应在可信的本机环境使用。按 `Ctrl+C` 停止服务。多个实例必须使用不同的监听地址和独立状态目录，详见第 5 节。
 
-在 Windows 上，用 `-Proxy` 覆盖 `bps.ps1` 的默认代理。
+在 Windows 上，`bps.ps1` 默认使用 `http://127.0.0.1:10808`。如需更改代理，请指定 `-Proxy`。
 
 ```powershell
-.\bps.ps1 -Proxy http://127.0.0.1:10808
+.\bps.ps1
 .\bps.ps1 -Status
 ```
 

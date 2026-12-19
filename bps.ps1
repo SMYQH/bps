@@ -10,7 +10,7 @@
 param(
     [switch]$Check,
     [switch]$Status,
-    [string]$Proxy = "http://127.0.0.1:12450",
+    [string]$Proxy = "http://127.0.0.1:10808",
     [string]$Addr  = "127.0.0.1:8790"
 )
 

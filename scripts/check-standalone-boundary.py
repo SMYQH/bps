@@ -8,7 +8,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 TOP_FILES = {
-    ".gitattributes", ".gitignore", "LICENSE", "README.md", "go.mod", "go.sum",
+    ".gitattributes", ".gitignore", "README.md", "go.mod", "go.sum",
     "bps.ps1", "bps-codex.ps1", "oauth.example.json",
 }
 PACKAGES = {"auth", "basispoints", "gateway", "proxy", "retryafter", "sanitize"}

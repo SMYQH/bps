@@ -101,5 +101,4 @@ Windows 构建使用 `go build -o bps.exe ./cmd/bps`。附带的启动脚本默�
 ./bps --proxy http://127.0.0.1:7890 --upstream-rps 2
 ```
 
-发布包由 `scripts/package.sh` 仅构建 `./cmd/bps`，附带使用文档、许可、占位凭据示例及 Windows 启动脚本。
-
+`scripts/package.sh` 仅构建 `./cmd/bps`。发布包附带使用文档和占位凭据示例，Windows 版另附启动脚本。

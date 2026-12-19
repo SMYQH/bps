@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -102,9 +103,13 @@ func TestDeviceFlow(t *testing.T) {
 			if err = SaveDeviceCredentials(dest, creds); err != nil {
 				t.Fatal(err)
 			}
-			st, _ := os.Stat(dest)
-			if st.Mode().Perm() != 0600 {
-				t.Fatal("unsafe mode")
+			st, err := os.Stat(dest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Windows reports the read-only attribute, not POSIX permissions.
+			if runtime.GOOS != "windows" && st.Mode().Perm() != 0600 {
+				t.Fatalf("credential permissions = %o, want 0600", st.Mode().Perm())
 			}
 			store, err := Load(dest)
 			if err != nil {

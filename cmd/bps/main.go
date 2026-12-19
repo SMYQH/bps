@@ -1,4 +1,4 @@
-// Command bps-local runs a loopback Responses-API bridge that lets Codex talk to
+// Command bps runs a loopback Responses-API bridge that lets Codex talk to
 // the ChatGPT Excel (Basispoints) gateway using your own ChatGPT login.
 //
 // It reads an independent BPS OAuth file and writes new credentials only during
@@ -29,7 +29,7 @@ var version = "0.4.0"
 
 func main() {
 	log.SetFlags(0)
-	log.SetPrefix("[bps-local] ")
+	log.SetPrefix("[bps] ")
 
 	var (
 		login         = flag.Bool("login", false, "perform BPS login and save a new independent OAuth file")
@@ -37,15 +37,15 @@ func main() {
 		browserPath   = flag.String("browser-path", "", "Chrome, Chromium, or Edge executable for --login --login-method browser")
 		noBrowser     = flag.Bool("no-browser", false, "device login only: print login URL without opening a browser")
 		addr          = flag.String("addr", "127.0.0.1:8790", "loopback address to listen on")
-		authPath      = flag.String("auth", "", "BPS OAuth file (default: $BPS_AUTH_FILE or ~/.bps-local/oauth.json)")
+		authPath      = flag.String("auth", "", "BPS OAuth file (default: $BPS_AUTH_FILE or ~/.bps/oauth.json)")
 		showAuthPath  = flag.Bool("auth-path", false, "print selected OAuth file path without reading credentials")
-		proxyURL      = flag.String("proxy", os.Getenv("BPS_LOCAL_PROXY"), "outbound proxy URL, e.g. http://127.0.0.1:7890")
+		proxyURL      = flag.String("proxy", os.Getenv("BPS_PROXY"), "outbound proxy URL, e.g. http://127.0.0.1:7890")
 		transport     = flag.String("upstream-transport", "ws", "official BPS upstream transport: ws only (local API stays HTTP/SSE)")
 		wsIdle        = flag.Duration("ws-idle-timeout", 2*time.Minute, "maximum wait for the next upstream WebSocket event")
 		maxConcurrent = flag.Int("max-concurrent", gateway.DefaultLimits().PerAccount, "maximum active requests and fixed task slots per account (1-10000)")
 		maxPending    = flag.Int("max-pending", 64, "maximum requests waiting for a task slot; 0 disables queuing")
 		queueWait     = flag.Duration("queue-timeout", 30*time.Second, "total admission and upstream-start wait budget (does not limit generation time)")
-		stateDir      = flag.String("state-dir", os.Getenv("BPS_LOCAL_STATE_DIR"), "private task state directory (default ~/.bps-local/local-state); preserve across restarts")
+		stateDir      = flag.String("state-dir", os.Getenv("BPS_STATE_DIR"), "private task state directory (default ~/.bps/local-state); preserve across restarts")
 		upstreamRPS   = flag.Int("upstream-rps", 0, "per-account response.create starts in any rolling second; 0 disables (maximum 10000)")
 		rateWait      = flag.Duration("rate-wait-timeout", 30*time.Second, "maximum wait for an upstream start slot")
 		ratePending   = flag.Int("rate-max-pending", 64, "maximum pending upstream starts per account; 0 uses the default 64")
@@ -73,7 +73,7 @@ func main() {
 	}
 
 	if *showVersion {
-		fmt.Println("bps-local", version)
+		fmt.Println("bps", version)
 		return
 	}
 	if *showAuthPath {

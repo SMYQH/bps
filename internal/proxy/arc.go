@@ -223,7 +223,7 @@ func (s *Server) startARC(parent context.Context, body []byte, token, account st
 			Topic string `json:"command_topic_id"`
 		} `json:"client_sync"`
 	}
-	payload := map[string]any{"surface": "excel", "document_id": newRequestID(), "document_title": "bps-local text-only diagnostic (no workbook)", "supported_tools": []any{}}
+	payload := map[string]any{"surface": "excel", "document_id": newRequestID(), "document_title": "bps text-only diagnostic (no workbook)", "supported_tools": []any{}}
 	if err = s.arcHTTP(ctx, "POST", "arc/executors/register", payload, token, account, &registration); err != nil {
 		return
 	}

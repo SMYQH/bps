@@ -27,7 +27,7 @@ func TestLiveBPSAccessDiagnostic(t *testing.T) {
 	if err != nil {
 		t.Fatal("could not load local credentials")
 	}
-	s, err := New(Config{ProxyURL: os.Getenv("BPS_LOCAL_PROXY")}, store)
+	s, err := New(Config{ProxyURL: os.Getenv("BPS_PROXY")}, store)
 	if err != nil {
 		t.Fatal("could not initialize bridge client")
 	}
@@ -149,7 +149,7 @@ func TestLiveARCTextSession(t *testing.T) {
 	if err != nil {
 		t.Fatal("local credentials unavailable")
 	}
-	s, err := New(Config{ProxyURL: os.Getenv("BPS_LOCAL_PROXY"), ARCTextSession: true, Verbose: true}, store)
+	s, err := New(Config{ProxyURL: os.Getenv("BPS_PROXY"), ARCTextSession: true, Verbose: true}, store)
 	if err != nil {
 		t.Fatal("could not initialize bridge")
 	}
@@ -185,7 +185,7 @@ func TestLiveBPSCredentialComparison(t *testing.T) {
 	if err != nil {
 		t.Fatal("diagnostic credentials unavailable")
 	}
-	s, err := New(Config{ProxyURL: os.Getenv("BPS_LOCAL_PROXY"), Verbose: true}, store)
+	s, err := New(Config{ProxyURL: os.Getenv("BPS_PROXY"), Verbose: true}, store)
 	if err != nil {
 		t.Fatal("could not initialize bridge")
 	}
@@ -239,7 +239,7 @@ func TestLiveWSSubprotocolAuthorization(t *testing.T) {
 	if err != nil {
 		t.Fatal("local credentials unavailable")
 	}
-	s, err := New(Config{ProxyURL: os.Getenv("BPS_LOCAL_PROXY"), Verbose: true}, store)
+	s, err := New(Config{ProxyURL: os.Getenv("BPS_PROXY"), Verbose: true}, store)
 	if err != nil {
 		t.Fatal("could not initialize bridge")
 	}
@@ -277,7 +277,7 @@ func TestLiveBPSMetadataIDFormat(t *testing.T) {
 	if err != nil {
 		t.Fatal("local credentials unavailable")
 	}
-	s, err := New(Config{ProxyURL: os.Getenv("BPS_LOCAL_PROXY"), Verbose: true}, store)
+	s, err := New(Config{ProxyURL: os.Getenv("BPS_PROXY"), Verbose: true}, store)
 	if err != nil {
 		t.Fatal("could not initialize bridge")
 	}
@@ -362,7 +362,7 @@ func TestLiveBPSResponsesMetadata(t *testing.T) {
 	if transport == "" {
 		transport = "ws"
 	}
-	s, err := New(Config{ProxyURL: os.Getenv("BPS_LOCAL_PROXY"), ToolsVersion: version, Verbose: true, UpstreamTransport: transport}, store)
+	s, err := New(Config{ProxyURL: os.Getenv("BPS_PROXY"), ToolsVersion: version, Verbose: true, UpstreamTransport: transport}, store)
 	if err != nil {
 		t.Fatal("could not initialize bridge")
 	}

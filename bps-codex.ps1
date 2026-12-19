@@ -67,13 +67,13 @@ if (-not $listening) {
 }
 
 $q = [char]34
-$providerDef = 'model_providers.bps-local={name=' + $q + 'bps-local' + $q +
+$providerDef = 'model_providers.bps={name=' + $q + 'bps' + $q +
                ',base_url=' + $q + 'http://' + $addr + '/v1' + $q +
                ',wire_api=' + $q + 'responses' + $q +
                ',requires_openai_auth=false}'
 
 $codexArgs = [System.Collections.Generic.List[string]]::new()
-$codexArgs.Add('-c'); $codexArgs.Add('model_provider=bps-local')
+$codexArgs.Add('-c'); $codexArgs.Add('model_provider=bps')
 $codexArgs.Add('-c'); $codexArgs.Add($providerDef)
 $codexArgs.Add('-c'); $codexArgs.Add("model=$Model")
 if ($Effort -ne '') {

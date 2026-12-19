@@ -1,21 +1,21 @@
-# bps-local 使用说明
+# bps 使用说明
 
-本文介绍独立 `cmd/bps-local`，不涉及 CPA 插件、管理界面或其他服务。上游使用产品内部的 BPS 接口，本文说明源码行为，不保证当前账号或接口可用。
+本文介绍独立 `cmd/bps`，不涉及 CPA 插件、管理界面或其他服务。上游使用产品内部的 BPS 接口，本文说明源码行为，不保证当前账号或接口可用。
 
 ## 1. 构建
 
 准备 Go 1.26.0 或更高版本，在源码根目录执行：
 
 ```bash
-go build -o bps-local ./cmd/bps-local
-./bps-local --help
+go build -o bps ./cmd/bps
+./bps --help
 ```
 
 Windows PowerShell：
 
 ```powershell
-go build -o bps-local.exe ./cmd/bps-local
-.\bps-local.exe --help
+go build -o bps.exe ./cmd/bps
+.\bps.exe --help
 ```
 
 下载依赖可能需要网络。本地构建不要求目录名称与 Go module 路径一致。
@@ -27,7 +27,7 @@ go build -o bps-local.exe ./cmd/bps-local
 ### 设备码登录
 
 ```bash
-./bps-local --login --proxy http://127.0.0.1:7890
+./bps --login --proxy http://127.0.0.1:7890
 ```
 
 终端输出登录地址和设备码，并尝试打开浏览器。由你在浏览器完成授权，程序最多等待 15 分钟。也可显式添加 `--login-method device`。
@@ -35,7 +35,7 @@ go build -o bps-local.exe ./cmd/bps-local
 无桌面 Linux 或需要在另一台电脑完成授权时：
 
 ```bash
-./bps-local --login --no-browser --proxy http://127.0.0.1:7890
+./bps --login --no-browser --proxy http://127.0.0.1:7890
 ```
 
 在自己的电脑打开终端输出的网址并输入设备码，保持服务器上的命令运行，等待凭据保存完成。
@@ -45,8 +45,8 @@ go build -o bps-local.exe ./cmd/bps-local
 本机需要已安装 Chrome、Chromium 或 Edge，并具有可显示浏览器窗口的桌面环境：
 
 ```bash
-./bps-local --login --login-method browser \
-  --auth "$HOME/.bps-local/browser-oauth.json" \
+./bps --login --login-method browser \
+  --auth "$HOME/.bps/browser-oauth.json" \
   --proxy http://127.0.0.1:7890
 ```
 
@@ -57,20 +57,20 @@ go build -o bps-local.exe ./cmd/bps-local
 若自动发现浏览器失败，添加 `--browser-path`，例如：
 
 ```bash
-./bps-local --login --login-method browser \
+./bps --login --login-method browser \
   --browser-path /usr/bin/chromium \
-  --auth "$HOME/.bps-local/browser-oauth.json" \
+  --auth "$HOME/.bps/browser-oauth.json" \
   --proxy http://127.0.0.1:7890
 ```
 
-`--browser-path` 应指向本机实际安装的浏览器可执行文件。通过 `--proxy` 或 `BPS_LOCAL_PROXY` 指定代理后，浏览器和 Token 交换使用该代理；两者均未配置时，浏览器授权全流程直连，不自动推断系统代理。浏览器模式仅接受不含用户名密码的 HTTP、HTTPS 或 SOCKS 代理 URL。需要使用带认证的上游代理时，先配置本机代理转发，再把本机无认证地址传给 CLI。
+`--browser-path` 应指向本机实际安装的浏览器可执行文件。通过 `--proxy` 或 `BPS_PROXY` 指定代理后，浏览器和 Token 交换使用该代理；两者均未配置时，浏览器授权全流程直连，不自动推断系统代理。浏览器模式仅接受不含用户名密码的 HTTP、HTTPS 或 SOCKS 代理 URL。需要使用带认证的上游代理时，先配置本机代理转发，再把本机无认证地址传给 CLI。
 
 ### 凭据保存与检查
 
-OAuth 文件路径的优先级为：`--auth` 参数、`BPS_AUTH_FILE` 环境变量、`~/.bps-local/oauth.json`。例如，为另一个账号使用独立文件：
+OAuth 文件路径的优先级为：`--auth` 参数、`BPS_AUTH_FILE` 环境变量、`~/.bps/oauth.json`。例如，为另一个账号使用独立文件：
 
 ```bash
-./bps-local --login --auth "$HOME/.bps-local/account-2.json" \
+./bps --login --auth "$HOME/.bps/account-2.json" \
   --proxy http://127.0.0.1:7890
 ```
 
@@ -83,8 +83,8 @@ OAuth 文件路径的优先级为：`--auth` 参数、`BPS_AUTH_FILE` 环境变�
 只检查本地文件信息：
 
 ```bash
-./bps-local --auth-path
-./bps-local --check --auth "$HOME/.bps-local/account-2.json"
+./bps --auth-path
+./bps --check --auth "$HOME/.bps/account-2.json"
 ```
 
 `--check` 不发起生成请求。它打印的账号、有效期和 scope 是本地读取或解码的结果，不能证明 BPS 模型权限；授权成功后的 “generation not yet verified” 也表示还未做真实生成验证。
@@ -94,13 +94,13 @@ OAuth 文件路径的优先级为：`--auth` 参数、`BPS_AUTH_FILE` 环境变�
 启动默认端口 `127.0.0.1:8790`：
 
 ```bash
-./bps-local --proxy http://127.0.0.1:7890
+./bps --proxy http://127.0.0.1:7890
 ```
 
 或通过环境变量指定代理：
 
 ```bash
-BPS_LOCAL_PROXY=http://127.0.0.1:7890 ./bps-local
+BPS_PROXY=http://127.0.0.1:7890 ./bps
 ```
 
 `--proxy` 优先于环境变量，支持 `http`、`https`、`socks5`、`socks5h` 地址。浏览器授权模式另要求代理 URL 不含用户名密码。登录和运行服务是两个独立命令，需要分别配置代理；代理地址不会因为一次登录而自动成为后续启动的配置。需要固定代理出口时，请在这两个命令中都显式指定。
@@ -108,8 +108,8 @@ BPS_LOCAL_PROXY=http://127.0.0.1:7890 ./bps-local
 使用指定授权文件和端口：
 
 ```bash
-./bps-local --auth "$HOME/.bps-local/account-2.json" \
-  --addr 127.0.0.1:8791 --state-dir "$HOME/.bps-local/account-2-state" \
+./bps --auth "$HOME/.bps/account-2.json" \
+  --addr 127.0.0.1:8791 --state-dir "$HOME/.bps/account-2-state" \
   --proxy http://127.0.0.1:7890
 ```
 
@@ -122,7 +122,7 @@ Windows 附带脚本 `bps.ps1` 的默认代理为 `http://127.0.0.1:12450`。如
 .\bps.ps1 -Status
 ```
 
-需要自定义 OAuth 文件时，可直接调用 `.\bps-local.exe --auth ... --proxy ...`。`bps-codex.ps1` 是配套的本地客户端启动脚本，需要另外安装客户端并先启动桥接器，其参数可直接查看脚本。
+需要自定义 OAuth 文件时，可直接调用 `.\bps.exe --auth ... --proxy ...`。`bps-codex.ps1` 是配套的本地客户端启动脚本，需要另外安装客户端并先启动桥接器，其参数可直接查看脚本。
 
 ## 4. 请求与会话
 
@@ -196,14 +196,14 @@ curl -N http://127.0.0.1:8790/v1/responses \
 例如，允许最多 8 个活动请求，同时将拨号与生成启动各自限制为每秒 2 次：
 
 ```bash
-./bps-local --proxy http://127.0.0.1:7890 \
+./bps --proxy http://127.0.0.1:7890 \
   --max-concurrent 8 --max-pending 64 --queue-timeout 30s \
   --upstream-rps 2 --rate-wait-timeout 30s --rate-max-pending 64
 ```
 
 这些参数是本地资源控制，不代表已验证的上游并发或速率额度；提高数值不保证上游会接受更多请求。
 
-状态目录按 `--state-dir`、`BPS_LOCAL_STATE_DIR`、`~/.bps-local/local-state` 的顺序选取。首次运行服务会在其中创建 `task.key` 和 `owner.lock`，用于维持 task 身份并独占目录。状态不包含 OAuth 凭据、对话历史或刷新状态。登录、`--check` 和协议诊断模式不创建或占用该目录。
+状态目录按 `--state-dir`、`BPS_STATE_DIR`、`~/.bps/local-state` 的顺序选取。首次运行服务会在其中创建 `task.key` 和 `owner.lock`，用于维持 task 身份并独占目录。状态不包含 OAuth 凭据、对话历史或刷新状态。登录、`--check` 和协议诊断模式不创建或占用该目录。
 
 升级时先停止旧进程，替换二进制，再沿用原状态目录。正常重启会保留相同账号及槽位的 task 身份。不要删除或重建 `task.key`；已有 `owner.lock` 却缺少 key 时程序会拒绝启动，应恢复原 key。非 Windows 系统要求目录权限为 `0700`、文件为 `0600`；Windows 沿用父目录 ACL，并检查普通文件、符号链接和独占锁。
 
@@ -217,17 +217,17 @@ curl -N http://127.0.0.1:8790/v1/responses \
 | `--login-method` | `device`；可选 `browser`，仅与 `--login` 一起使用 |
 | `--browser-path` | 浏览器授权使用的 Chrome、Chromium 或 Edge 可执行文件路径；省略时自动发现 |
 | `--no-browser` | 设备码登录只打印 URL 和设备码，不自动打开浏览器；不支持 browser 模式 |
-| `--auth` | OAuth 文件；未指定时读取 `BPS_AUTH_FILE` 或 `~/.bps-local/oauth.json` |
+| `--auth` | OAuth 文件；未指定时读取 `BPS_AUTH_FILE` 或 `~/.bps/oauth.json` |
 | `--auth-path` | 输出选中的 OAuth 路径后退出，不读取凭据 |
 | `--check` | 检查本地凭据信息，不验证上游生成 |
 | `--addr` | `127.0.0.1:8790`，仅允许回环地址 |
-| `--proxy` | 默认读取 `BPS_LOCAL_PROXY` |
+| `--proxy` | 默认读取 `BPS_PROXY` |
 | `--upstream-transport` | `ws`，唯一支持的上游传输；旧 `sse` 会被拒绝 |
 | `--ws-idle-timeout` | `2m`，等待下一条上游 WS 事件的最长时间，不是总生成时长 |
 | `--max-concurrent` | `4`，每账号活动请求上限及固定 task 槽位数，范围 `1–10000` |
 | `--max-pending` | `64`，等待 task 槽位的请求上限；`0` 关闭排队 |
 | `--queue-timeout` | `30s`，排队及上游启动等待的总预算，必须大于 `0` |
-| `--state-dir` | `BPS_LOCAL_STATE_DIR` 或 `~/.bps-local/local-state`，须在重启时保留 |
+| `--state-dir` | `BPS_STATE_DIR` 或 `~/.bps/local-state`，须在重启时保留 |
 | `--upstream-rps` | `0`，关闭启动限速；正整数分别限制每账号滚动 1 秒的 WS 拨号和 `response.create`，最大 `10000` |
 | `--rate-wait-timeout` | `30s`，单次启动门控等待上限；`0` 使用默认值 |
 | `--rate-max-pending` | `64`，每账号等待启动的数量上限；`0` 使用默认值 |
@@ -239,7 +239,7 @@ curl -N http://127.0.0.1:8790/v1/responses \
 | `--diagnostic-effort` | `medium`，诊断推理强度；`max` 仅用于 `gpt-6.2-astra` 或 `gpt-6.2-sol` |
 | `--diagnostic-output` | `bps-protocol-diagnostic.json`，必须是尚不存在的报告文件 |
 
-诊断模式需要 `--proxy` 或 `BPS_LOCAL_PROXY`，会产生真实请求和用量；不能与登录、本地检查、ARC、版本输出或路径输出模式组合。它只记录协议观测，不判断账号是否“降智”，不改变账号状态。日常使用无需运行。
+诊断模式需要 `--proxy` 或 `BPS_PROXY`，会产生真实请求和用量；不能与登录、本地检查、ARC、版本输出或路径输出模式组合。它只记录协议观测，不判断账号是否“降智”，不改变账号状态。日常使用无需运行。
 
 ## 7. 排查
 

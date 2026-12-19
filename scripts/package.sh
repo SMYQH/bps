@@ -2,8 +2,8 @@
 # Build release archives for all supported platforms.
 #
 # Usage:  ./scripts/package.sh [version]
-# Output: dist/bps-local-<version>-<os>-<arch>.zip  (Windows)
-#         dist/bps-local-<version>-<os>-<arch>.tar.gz (others)
+# Output: dist/bps-<version>-<os>-<arch>.zip  (Windows)
+#         dist/bps-<version>-<os>-<arch>.tar.gz (others)
 set -euo pipefail
 
 # macOS tar otherwise adds AppleDouble entries with local extended attributes.
@@ -14,7 +14,7 @@ cd "$ROOT"
 
 VERSION="${1:-}"
 if [ -z "$VERSION" ]; then
-  VERSION="$(sed -n 's/^var version = "\([^"]*\)"$/\1/p' cmd/bps-local/main.go)"
+  VERSION="$(sed -n 's/^var version = "\([^"]*\)"$/\1/p' cmd/bps/main.go)"
   VERSION="${VERSION:-dev}"
 fi
 if [[ ! "$VERSION" =~ ^[[:alnum:]][[:alnum:]._-]*$ ]]; then
@@ -32,7 +32,7 @@ DIST="$ROOT/dist"
 rm -rf "$DIST"
 mkdir -p "$DIST"
 
-echo "packaging bps-local $VERSION"
+echo "packaging bps $VERSION"
 
 # Helper scripts and docs ship inside every archive so a user who unzips one
 # file has everything needed to run it.
@@ -41,15 +41,15 @@ STAGE_WIN=(bps.ps1 bps-codex.ps1)
 
 build_one() {
   local os="$1" arch="$2"
-  local name="bps-local-${VERSION}-${os}-${arch}"
-  local exe="bps-local"
-  [ "$os" = "windows" ] && exe="bps-local.exe"
+  local name="bps-${VERSION}-${os}-${arch}"
+  local exe="bps"
+  [ "$os" = "windows" ] && exe="bps.exe"
 
   echo "  building ${os}/${arch}"
   CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" \
     go build -trimpath \
       -ldflags "-s -w -X main.version=${VERSION}" \
-      -o "$DIST/$name/$exe" ./cmd/bps-local
+      -o "$DIST/$name/$exe" ./cmd/bps
 
   for f in "${STAGE_FILES[@]}"; do
     mkdir -p "$DIST/$name/$(dirname "$f")"

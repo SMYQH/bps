@@ -188,7 +188,7 @@ func TestDefaultPathIsIsolated(t *testing.T) {
 	t.Setenv("BPS_AUTH_FILE", "")
 	t.Setenv("CODEX_HOME", t.TempDir())
 	home, _ := os.UserHomeDir()
-	if got := DefaultPath(); got != filepath.Join(home, ".bps-local", "oauth.json") {
+	if got := DefaultPath(); got != filepath.Join(home, ".bps", "oauth.json") {
 		t.Fatalf("unexpected default %s", got)
 	}
 	override := filepath.Join(t.TempDir(), "separate.json")

@@ -1,6 +1,4 @@
-# bps-local
-
-**QQ 交流群：`1135421637`** · 项目使用与问题交流。
+# bps
 
 将本机的 Responses API 请求转换为 ChatGPT Excel / Basispoints（BPS）请求的 Go 命令行桥接器。客户端通过 HTTP 发送请求、通过 SSE 接收事件；桥接器通过 WebSocket 连接 BPS 上游。
 
@@ -15,22 +13,22 @@ Responses 客户端 → http://127.0.0.1:8790/v1/responses → BPS WebSocket
 安装 Go 1.26.0 或更高版本，进入本目录构建：
 
 ```bash
-go build -o bps-local ./cmd/bps-local
+go build -o bps ./cmd/bps
 ```
 
 以下示例使用本机 `7890` 代理端口，请替换成自己的代理地址。先完成独立 BPS 授权，默认使用设备码登录：
 
 ```bash
-./bps-local --login --proxy http://127.0.0.1:7890
+./bps --login --proxy http://127.0.0.1:7890
 ```
 
-终端显示设备码并打开授权页面，由你完成登录与确认。默认保存到 `~/.bps-local/oauth.json`；若文件已存在，程序拒绝覆盖，可用 `--auth` 指定另一个文件。程序不会自动读取或修改 Codex 的授权文件。
+终端显示设备码并打开授权页面，由你完成登录与确认。默认保存到 `~/.bps/oauth.json`；若文件已存在，程序拒绝覆盖，可用 `--auth` 指定另一个文件。程序不会自动读取或修改 Codex 的授权文件。
 
 也可以使用普通浏览器授权，无需输入设备码。需要已安装 Chrome、Chromium 或 Edge：
 
 ```bash
-./bps-local --login --login-method browser \
-  --auth "$HOME/.bps-local/browser-oauth.json" \
+./bps --login --login-method browser \
+  --auth "$HOME/.bps/browser-oauth.json" \
   --proxy http://127.0.0.1:7890
 ```
 
@@ -41,7 +39,7 @@ go build -o bps-local ./cmd/bps-local
 启动桥接器，保持该终端运行：
 
 ```bash
-./bps-local --proxy http://127.0.0.1:7890
+./bps --proxy http://127.0.0.1:7890
 ```
 
 若登录时指定了另一个 OAuth 文件，启动时也需指定同一个 `--auth` 路径。
@@ -77,15 +75,15 @@ curl -N http://127.0.0.1:8790/v1/responses \
 - 使用固定 task 槽位池：默认每账号并发 `4`、等待队列 `64`、排队及上游启动等待预算 `30s`。这些是本地配置，不代表上游允许的并发。
 - 可选 `--upstream-rps` 分别限制每账号的 WebSocket 拨号和 `response.create` 启动速率，默认 `0`（关闭限速，仍保留并发限制）。握手安全重试也计入拨号限制。
 - 每次请求自带完整上下文，不跨客户端追加历史；不支持 `previous_response_id`。复用 task 槽位不会复用调用方的对话历史。
-- task 身份保存在 `~/.bps-local/local-state`，重启沿用；同一状态目录同时只允许一个服务进程使用。
+- task 身份保存在 `~/.bps/local-state`，重启沿用；同一状态目录同时只允许一个服务进程使用。
 - 独立 CLI 的图片输入使用 HTTPS 图片 URL；不提供内联图片的公开托管地址。
 - 不执行 Excel 工作簿操作，不提供上游托管的搜索、文件搜索或图像生成工具。
 - OAuth 文件可保存 Access Token、Refresh Token 和有效期等元数据，但 **CLI 不自动使用 Refresh Token 刷新授权**。登录完成和 `--check` 均不验证真实生成权限。
 
-Windows 构建使用 `go build -o bps-local.exe ./cmd/bps-local`。附带的启动脚本默认代理是 `12450`，使用 `7890` 时请显式覆盖：
+Windows 构建使用 `go build -o bps.exe ./cmd/bps`。附带的启动脚本默认代理是 `12450`，使用 `7890` 时请显式覆盖：
 
 ```powershell
-.\bps-local.exe --login --proxy http://127.0.0.1:7890
+.\bps.exe --login --proxy http://127.0.0.1:7890
 .\bps.ps1 -Proxy http://127.0.0.1:7890
 ```
 
@@ -100,15 +98,8 @@ Windows 构建使用 `go build -o bps-local.exe ./cmd/bps-local`。附带的启�
 例如，在默认并发下启用每秒两次的启动限制：
 
 ```bash
-./bps-local --proxy http://127.0.0.1:7890 --upstream-rps 2
+./bps --proxy http://127.0.0.1:7890 --upstream-rps 2
 ```
 
-发布包由 `scripts/package.sh` 仅构建 `./cmd/bps-local`，附带使用文档、许可、占位凭据示例及 Windows 启动脚本。
+发布包由 `scripts/package.sh` 仅构建 `./cmd/bps`，附带使用文档、许可、占位凭据示例及 Windows 启动脚本。
 
-## 许可与来源
-
-项目许可、第三方声明及依赖许可原文统一见根目录 [LICENSE](LICENSE)。
-
-## 社区
-
-- [LINUX DO](https://linux.do/) · 项目发布与交流。

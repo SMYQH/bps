@@ -65,7 +65,7 @@ func DefaultPath() string {
 	if err != nil {
 		return ""
 	}
-	return filepath.Join(dir, ".bps-local", "oauth.json")
+	return filepath.Join(dir, ".bps", "oauth.json")
 }
 
 // Load reads the credential file once and validates that it is a ChatGPT login.

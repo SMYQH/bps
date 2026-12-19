@@ -1,4 +1,4 @@
-# bps-local launcher for PowerShell.
+# bps launcher for PowerShell.
 #
 #   .\bps.ps1            start the bridge (Ctrl+C to stop)
 #   .\bps.ps1 -Check     verify credentials without starting
@@ -15,11 +15,11 @@ param(
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$exe  = Join-Path $root "bps-local.exe"
+$exe  = Join-Path $root "bps.exe"
 
 if (-not (Test-Path $exe)) {
-    Write-Host "bps-local.exe not found. Build it first:" -ForegroundColor Red
-    Write-Host "  go build -o bps-local.exe ./cmd/bps-local"
+    Write-Host "bps.exe not found. Build it first:" -ForegroundColor Red
+    Write-Host "  go build -o bps.exe ./cmd/bps"
     exit 1
 }
 
@@ -52,7 +52,7 @@ if ($Check) {
 $existing = Get-BridgeProcess
 if ($existing) {
     Write-Host "A bridge is already listening on $Addr (pid $($existing.OwningProcess))." -ForegroundColor Yellow
-    Write-Host "Stop it first:  Get-Process bps-local | Stop-Process -Force"
+    Write-Host "Stop it first:  Get-Process bps | Stop-Process -Force"
     exit 1
 }
 

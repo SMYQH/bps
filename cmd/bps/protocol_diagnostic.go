@@ -50,7 +50,7 @@ func validateProtocolDiagnosticFlags(options *protocolDiagnosticFlags, other pro
 		return errors.New("--diagnostic-output must specify a new report file")
 	}
 	if strings.TrimSpace(other.ProxyURL) == "" {
-		return errors.New("--protocol-diagnostic requires --proxy or BPS_LOCAL_PROXY; direct connections are disabled")
+		return errors.New("--protocol-diagnostic requires --proxy or BPS_PROXY; direct connections are disabled")
 	}
 	u, err := url.Parse(other.ProxyURL)
 	if err != nil || u.Host == "" || u.Hostname() == "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {

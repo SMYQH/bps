@@ -1,17 +1,17 @@
 # BPS WebSocket 协议观测
 
-`bps-local --protocol-diagnostic` 使用已有的独立 BPS OAuth 文件，通过指定代理向 BPS 发送最多两次短 WebSocket 请求，并保存脱敏 JSON 报告。它用于观察协议信号，不评定模型质量，也不会根据门票或模型字段差异声明账号“降智”。
+`bps --protocol-diagnostic` 使用已有的独立 BPS OAuth 文件，通过指定代理向 BPS 发送最多两次短 WebSocket 请求，并保存脱敏 JSON 报告。它用于观察协议信号，不评定模型质量，也不会根据门票或模型字段差异声明账号“降智”。
 
 该命令不启动 HTTP 监听，不占用 `8790`，不创建或锁定独立 CLI 的 task 状态目录。它不执行设备登录，不交换 refresh token，不修改 OAuth 文件。真实运行会产生 BPS 请求，可能消耗对应账号的请求额度。
 
 ## 运行
 
-在 `bps-local` 目录构建并运行：
+在 `bps` 目录构建并运行：
 
 ```bash
-go build -o bps-local ./cmd/bps-local
-./bps-local --protocol-diagnostic \
-  --auth "$HOME/.bps-local/oauth.json" \
+go build -o bps ./cmd/bps
+./bps --protocol-diagnostic \
+  --auth "$HOME/.bps/oauth.json" \
   --proxy http://127.0.0.1:7890 \
   --diagnostic-output ./bps-protocol-diagnostic.json
 ```
@@ -19,8 +19,8 @@ go build -o bps-local ./cmd/bps-local
 默认模型仍为 `gpt-6-astra`。CLI `0.4.0` 可以显式指定 `gpt-6.2-astra` 或 `gpt-6.2-sol`；下面以 `gpt-6.2-sol` / `medium` 为例，同样最多发送两条真实短请求：
 
 ```bash
-./bps-local --protocol-diagnostic \
-  --auth "$HOME/.bps-local/oauth.json" \
+./bps --protocol-diagnostic \
+  --auth "$HOME/.bps/oauth.json" \
   --proxy http://127.0.0.1:7890 \
   --diagnostic-model gpt-6.2-sol \
   --diagnostic-effort medium \
@@ -29,9 +29,9 @@ go build -o bps-local ./cmd/bps-local
 
 这两个精确模型 ID 还允许显式设置 `--diagnostic-effort max`，发送到 BPS 的强度保持 `max`。模型与强度不会在上游拒绝后自动替换；`ultra` 不接受，需要 `max` 时必须显式指定。本次本地及 mock 测试不代表真实账号具有 6.2 模型权限，也不代表 BPS 已验证接受 `max`。
 
-`--auth` 默认使用 `BPS_AUTH_FILE`，否则读取 `~/.bps-local/oauth.json`。凭据必须属于 BPS 应用，且未过期；本地 JWT 声明校验不代表上游已授权，实际结果仍以 BPS 返回为准。
+`--auth` 默认使用 `BPS_AUTH_FILE`，否则读取 `~/.bps/oauth.json`。凭据必须属于 BPS 应用，且未过期；本地 JWT 声明校验不代表上游已授权，实际结果仍以 BPS 返回为准。
 
-代理必须通过 `--proxy` 或 `BPS_LOCAL_PROXY` 明确配置，支持 `http`、`https`、`socks5`、`socks5h`。没有代理时拒绝运行，不自动回退直连；TLS 证书校验保持启用。
+代理必须通过 `--proxy` 或 `BPS_PROXY` 明确配置，支持 `http`、`https`、`socks5`、`socks5h`。没有代理时拒绝运行，不自动回退直连；TLS 证书校验保持启用。
 
 | 参数 | 默认值 | 含义 |
 | --- | --- | --- |
@@ -79,8 +79,8 @@ go build -o bps-local ./cmd/bps-local
 如需重新授权，请单独执行明确的设备登录命令，并选择尚不存在的新 OAuth 文件：
 
 ```bash
-./bps-local --login \
-  --auth "$HOME/.bps-local/oauth-diagnostic-new.json" \
+./bps --login \
+  --auth "$HOME/.bps/oauth-diagnostic-new.json" \
   --proxy http://127.0.0.1:7890
 ```
 

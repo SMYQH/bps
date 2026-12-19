@@ -1,6 +1,6 @@
 # Build output
-/bps-local
-/bps-local.exe
+/bps
+/bps.exe
 /dist/
 /build/
 
@@ -35,7 +35,7 @@ __pycache__/
 *result*.json
 /runtime/
 /auths/
-/.bps-local/
+/.bps/
 /local-state/
 owner.lock
 task.key

@@ -27,7 +27,7 @@ def allowed(path):
         return path in TOP_FILES
     if len(parts) == 3 and parts[:2] == (".github", "workflows"):
         return parts[2] == "ci.yml"
-    if len(parts) == 3 and parts[:2] == ("cmd", "bps-local"):
+    if len(parts) == 3 and parts[:2] == ("cmd", "bps"):
         return parts[2].endswith(".go")
     if len(parts) == 3 and parts[0] == "internal" and parts[1] in PACKAGES:
         return parts[2].endswith(".go")

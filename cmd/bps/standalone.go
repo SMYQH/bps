@@ -20,7 +20,7 @@ func standaloneStateDir(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(homeDir, ".bps-local", "local-state"), nil
+	return filepath.Join(homeDir, ".bps", "local-state"), nil
 }
 
 func serveStandalone(ctx context.Context, bridge *proxy.Server, store proxy.CredentialSource, dir string, limits gateway.Limits, rps int) error {

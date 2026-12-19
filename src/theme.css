@@ -15,7 +15,6 @@
   --success: #007a55;
   --error: #b42331;
   --soft: #f9fafc;
-  --sky: #daedff;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -33,7 +32,6 @@
     --success: #67d9b2;
     --error: #ff919b;
     --soft: #1e232e;
-    --sky: #203754;
   }
 }
 body {
@@ -95,7 +93,7 @@ nav button:hover {
   display: grid;
   grid-template-columns: 211px minmax(0, 1fr);
   height: 100vh;
-  background: linear-gradient(150deg, var(--sky), var(--side) 40%);
+  background: var(--side);
 }
 aside {
   display: flex;
@@ -249,7 +247,7 @@ small {
   box-shadow: 0 0 0 4px #00ab751e;
 }
 .hero {
-  background: linear-gradient(115deg, var(--card), var(--sky));
+  background: var(--card);
   position: relative;
   overflow: hidden;
   padding: 18px 24px;
@@ -274,7 +272,6 @@ small {
   top: 0;
   width: 53%;
   height: 100%;
-  mask-image: linear-gradient(to right, transparent, black 45%);
 }
 .tag {
   display: inline-block;

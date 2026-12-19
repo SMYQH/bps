@@ -12,7 +12,7 @@ type Preview = {
   conflict: boolean;
   same: boolean;
 };
-export function Integrations({ s, run, error, t, notify }: PageProps) {
+export function Integrations({ s, run, error, t }: PageProps) {
   const [view, set] = useState<Preview | null>(null);
   const cc = s.mode === "cc";
   const action = (action: string) => {

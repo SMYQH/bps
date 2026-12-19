@@ -3,12 +3,9 @@ import { Button } from "../components/ui/button";
 import {
   Activity,
   ArrowRight,
-  ChartSpline,
   Check,
-  Clock3,
   Copy,
   Inbox,
-  Layers,
   Plus,
   Timer,
   Trash2,
@@ -105,26 +102,24 @@ export function Dashboard(props: PageProps) {
           viewBox="0 0 440 145"
           preserveAspectRatio="none"
         >
-          {Array.from({ length: 22 }, (_, i) => (
+          {Array.from({ length: 12 }, (_, i) => (
             <path
               key={i}
               d={
-                "M0 " +
-                (84 + i * 2) +
-                " C120 " +
-                (140 - i * 6) +
+                "M0 78 C120 " +
+                (140 - i * 11) +
                 " 137 " +
-                (-70 + i * 10) +
+                (-70 + i * 18) +
                 " 240 " +
-                (57 + i * 2) +
+                (57 + i * 3) +
                 " S390 " +
-                (180 - i * 10) +
+                (180 - i * 18) +
                 " 485 " +
-                (20 + i * 3)
+                (20 + i * 5)
               }
               fill="none"
-              stroke={i < 11 ? "#2686ef" : "#28bccc"}
-              strokeOpacity=".37"
+              stroke="var(--blue)"
+              strokeOpacity=".28"
               strokeWidth="1.35"
             />
           ))}
@@ -193,12 +188,6 @@ export function Dashboard(props: PageProps) {
               role="img"
               aria-label={data.join(", ")}
             >
-              <defs>
-                <linearGradient id="fill" x1="0" x2="0" y1="0" y2="1">
-                  <stop stopColor="#1383da" stopOpacity=".24" />
-                  <stop offset="1" stopColor="#1383da" stopOpacity=".01" />
-                </linearGradient>
-              </defs>
               {[0, 1, 2, 3, 4].map((i) => (
                 <path
                   key={i}
@@ -209,7 +198,8 @@ export function Dashboard(props: PageProps) {
               ))}
               <polygon
                 points={"0,122 " + points + " 600,122"}
-                fill="url(#fill)"
+                fill="var(--blue)"
+                fillOpacity=".10"
               />
               <polyline
                 points={points}

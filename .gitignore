@@ -40,3 +40,22 @@ __pycache__/
 owner.lock
 task.key
 .task-key-*
+
+# Desktop build and local state
+/target/
+/node_modules/
+/src-tauri/gen/
+/src-tauri/target/
+/web-dist/
+/release/
+/.superpowers/
+data/
+accounts/
+secrets.json
+*.db-journal
+*.pfx
+*.sig
+*.bak
+*.priv
+*.key.*
+*.tmp

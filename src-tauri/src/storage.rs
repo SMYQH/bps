@@ -120,6 +120,27 @@ impl Store {
             _lock: lock,
         };
         store.secrets()?;
+        // A crash after publishing JSON can precede the SQLite commit. Never
+        // schedule such a grant until the user explicitly enables it.
+        for entry in fs::read_dir(store.dir.join("accounts")).map_err(|_| IO)? {
+            let path = entry.map_err(|_| IO)?.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !Uuid::parse_str(id).is_ok_and(|v| v.to_string() == id) {
+                continue;
+            }
+            store
+                .db
+                .execute(
+                    "INSERT OR IGNORE INTO accounts(id,label,enabled) VALUES (?,?,0)",
+                    params![id, format!("Recovered {}", &id[..6])],
+                )
+                .map_err(|_| IO)?;
+        }
         Ok(store)
     }
     pub fn secrets(&self) -> Result<Secrets> {

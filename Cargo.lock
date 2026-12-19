@@ -277,6 +277,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "tokio",
  "tokio-stream",
  "tokio-tungstenite",
@@ -3578,6 +3579,7 @@ dependencies = [
 name = "smarter-gpt"
 version = "1.0.0"
 dependencies = [
+ "axum",
  "bridge",
  "chrono",
  "fs2",

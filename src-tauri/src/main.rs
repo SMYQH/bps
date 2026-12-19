@@ -1,36 +1,61 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
 compile_error!("Smarter GPT targets Windows x64 only");
-use tauri::Manager;
+mod accounts;
+mod integrations;
+mod service;
+mod storage;
+#[cfg(test)]
+mod storage_tests;
 #[cfg(test)]
 mod tests;
+mod updater;
 
-#[derive(Default)]
-struct Service {
-    listener: Option<tokio::net::TcpListener>,
-}
-impl Service {
-    fn running(&self) -> bool {
-        self.listener.is_some()
-    }
-}
+use accounts::*;
+use bridge::Result;
+use integrations::{codex, integration};
+use serde_json::{json, Value};
+use service::*;
+use std::path::PathBuf;
+use tauri::{Emitter, Manager, State};
+use updater::{check_update, finish};
 fn hide_on_close(label: &str) -> bool {
     label == "main"
 }
 fn show(app: &tauri::AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.show();
-        let _ = win.unminimize();
-        let _ = win.set_focus();
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
     }
 }
-#[tauri::command]
-fn get_status(service: tauri::State<Service>) -> bool {
-    service.running()
-}
 fn main() {
+    let exe = std::env::current_exe().unwrap();
+    let folder = exe.parent().unwrap();
+    let portable = folder.join("portable.flag").is_file();
+    let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("Missing LOCALAPPDATA"));
+    let dir = storage::root(folder, &local, portable);
+    let state = match storage::Store::open(dir.clone()).and_then(|s| Desktop::new(s, portable)) {
+        Ok(d) => d,
+        Err(code) => {
+            rfd::MessageDialog::new().set_title("Smarter GPT").set_level(rfd::MessageLevel::Error).set_description(format!("{code}\n{}\nCheck directory permissions and close other instances.\n请检查文件夹权限并关闭其他实例。",dir.display())).show();
+            return;
+        }
+    };
+    let auto = tauri_plugin_autostart::Builder::new()
+        .app_name(if portable {
+            "Smarter GPT Portable"
+        } else {
+            "Smarter GPT"
+        })
+        .build();
+    let update = tauri_plugin_updater::Builder::new()
+        .pubkey(option_env!("SMARTER_GPT_UPDATE_PUBKEY").unwrap_or(""))
+        .build();
     tauri::Builder::default()
-        .manage(Service::default())
+        .manage(state)
+        .plugin(auto)
+        .plugin(update)
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if hide_on_close(window.label()) {
@@ -39,14 +64,19 @@ fn main() {
                 }
             }
         })
-        .setup(|app| {
+        .setup(move |app| {
             use tauri::{
                 menu::MenuBuilder,
                 tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
             };
+            tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
+                .data_directory(dir.join("WebView"))
+                .build()?;
             let menu = MenuBuilder::new(app)
                 .text("show", "Smarter GPT")
-                .text("quit", "Exit")
+                .text("toggle", "Start / Stop · 启停代理")
+                .separator()
+                .text("quit", "Exit · 退出")
                 .build()?;
             TrayIconBuilder::new()
                 .icon(app.default_window_icon().unwrap().clone())
@@ -55,7 +85,34 @@ fn main() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => show(app),
-                    "quit" => app.exit(0),
+                    "toggle" | "quit" => {
+                        let quit = event.id.as_ref() == "quit";
+                        let app = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let d = app.state::<Desktop>();
+                            if d.pool.active() > 0 {
+                                show(&app);
+                                let _ =
+                                    app.emit_to("main", "tray", if quit { "quit" } else { "stop" });
+                                return;
+                            }
+                            if quit {
+                                let _ = d.stop(false).await;
+                                app.exit(0);
+                                return;
+                            }
+                            let running = d.service.lock().await.running();
+                            let result = if running {
+                                d.stop(false).await
+                            } else {
+                                d.start(app.clone(), false).await
+                            };
+                            if let Err(e) = result {
+                                show(&app);
+                                let _ = app.emit_to("main", "notice", e);
+                            }
+                        });
+                    }
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, e| {
@@ -73,10 +130,25 @@ fn main() {
                 .build(app)?;
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![get_status])
+        .invoke_handler(tauri::generate_handler![
+            get_status,
+            start_bridge,
+            stop_bridge,
+            save,
+            metrics,
+            clear_logs,
+            cancel_test,
+            playground,
+            login,
+            cancel_login,
+            confirm_login,
+            edit_account,
+            remove_account,
+            codex,
+            integration,
+            check_update,
+            finish
+        ])
         .run(tauri::generate_context!())
         .expect("Desktop startup failed")
 }
-mod storage;
-#[cfg(test)]
-mod storage_tests;

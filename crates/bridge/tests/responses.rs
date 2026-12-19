@@ -160,3 +160,144 @@ async fn disconnect_after_submit_is_final() {
             .contains("never-log-this"));
     }
 }
+
+#[tokio::test]
+#[ignore = "requires a local Codex installation"]
+async fn installed_codex_roundtrip() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (url, _, records) = server("test", format!("http://{}", l.local_addr().unwrap())).await;
+    let worker = tokio::spawn(async move {
+        let mut ws = accept_async(l.accept().await.unwrap().0).await.unwrap();
+        let v: Value =
+            serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(v["type"], "response.create");
+        assert_eq!(v["model"], "m");
+        let msg = json!({"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"SYNTHETIC_OK"}]});
+        for event in [
+            json!({"type":"response.created","response":{"id":"resp_1","output":[]}}),
+            json!({"type":"response.output_item.done","output_index":0,"item":msg}),
+            json!({"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[msg]}}),
+        ] {
+            ws.send(Message::text(event.to_string())).await.unwrap()
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        format!(
+            r#"model_provider="smarter_gpt"
+model="m"
+[model_providers.smarter_gpt]
+name="Smarter GPT"
+wire_api="responses"
+env_key="SMARTER_GPT_API_KEY"
+base_url="{}"
+request_max_retries=0
+stream_max_retries=0
+"#,
+            url.trim_end_matches("/responses")
+        ),
+    )
+    .unwrap();
+    let mut cmd = tokio::process::Command::new("codex");
+    cmd.current_dir(dir.path()).env_clear().kill_on_drop(true);
+    for name in [
+        "PATH",
+        "SystemRoot",
+        "TEMP",
+        "TMP",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "COMSPEC",
+        "PATHEXT",
+        "USERPROFILE",
+    ] {
+        if let Some(v) = std::env::var_os(name) {
+            cmd.env(name, v);
+        }
+    }
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        cmd.env("CODEX_HOME", dir.path())
+            .env("SMARTER_GPT_API_KEY", "test")
+            .args([
+                "exec",
+                "--skip-git-repo-check",
+                "--ephemeral",
+                "--sandbox",
+                "read-only",
+                "OK",
+            ])
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(String::from_utf8_lossy(&result.stdout).contains("SYNTHETIC_OK"));
+    worker.await.unwrap();
+    assert_eq!(records.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn stop_while_streaming() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (url, cancel, records) = server("", format!("http://{}", l.local_addr().unwrap())).await;
+    let worker = tokio::spawn(async move {
+        let mut ws = accept_async(l.accept().await.unwrap().0).await.unwrap();
+        assert!(ws.next().await.unwrap().is_ok());
+        ws.send(Message::text(
+            json!({"type":"response.output_text.delta","delta":"first"}).to_string(),
+        ))
+        .await
+        .unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+            .await
+            .unwrap();
+    });
+    let mut res = client("")
+        .unwrap()
+        .post(&url)
+        .json(&json!({"model":"m","input":"stop","stream":true}))
+        .send()
+        .await
+        .unwrap();
+    let chunk = res.chunk().await.unwrap().unwrap();
+    assert!(String::from_utf8_lossy(&chunk).contains("first"));
+    cancel.cancel();
+    worker.await.unwrap();
+    let rows = records.lock().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].outcome, "cancelled")
+}
+
+#[test]
+fn unknown_tools_and_incomplete_history_are_not_forwarded() {
+    let mut q = prepare(&json!({"input":"ok"}), "m", "medium").unwrap();
+    assert!(q
+        .translate(json!({"type":"response.output_item.added","item":{"type":"web_search_call"}}))
+        .is_err());
+    assert!(prepare(
+        &json!({"input":[{"type":"function_call_output","call_id":"c","output":"x"}]}),
+        "m",
+        "medium"
+    )
+    .is_err());
+    assert!(prepare(&json!({"input":"hi","stream":"false"}), "m", "medium").is_err());
+}
+#[test]
+fn independent_history_and_https_images() {
+    let input = json!({"input":[{"role":"user","content":[{"type":"input_image","image_url":"https://example.org/image.png"}]},
+ {"type":"custom_tool_call","call_id":"abc","namespace":"functions","name":"do","input":"hello"},
+ {"type":"custom_tool_call_output","call_id":"abc","output":"ok"}],"reasoning":{"effort":"max"}});
+    let a = prepare(&input, "gpt-6.2-sol", "low").unwrap();
+    let b = prepare(&input, "gpt-6.2-sol", "low").unwrap();
+    assert_ne!(a.body["metadata"]["task_id"], b.body["metadata"]["task_id"]);
+    assert_eq!(a.body["reasoning_effort"], "max");
+    assert_eq!(a.body["input"][2]["name"], "run_officejs");
+    assert_eq!(a.body["input"][3]["type"], "function_call_output")
+}

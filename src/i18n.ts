@@ -5,3 +5,73 @@ export function locale(preference: string, system: string) {
       : "en"
     : preference;
 }
+export const errors: Record<string, [string, string]> = {
+  storage_error: ["Could not read or write local data.", "无法读写本地数据。"],
+  port_busy: [
+    "Port is busy. Select another in Settings.",
+    "端口被占用，请在设置中更改。",
+  ],
+  invalid_key: [
+    "Use printable ASCII without spaces for the API key.",
+    "密钥应使用不含空格的可打印 ASCII 字符。",
+  ],
+  oauth_timeout: ["Login timed out.", "登录超时。"],
+  oauth_rejected: ["Authorization rejected.", "授权被拒绝。"],
+  oauth_network: [
+    "Cannot reach OAuth service. Check proxy settings.",
+    "无法连接授权服务，请检查代理设置。",
+  ],
+  invalid_json: ["Invalid JSON.", "JSON 格式无效。"],
+  invalid_oauth: [
+    "Expected a BPS OAuth file. Codex auth.json is excluded.",
+    "请选择 BPS OAuth 文件，不能使用 Codex auth.json。",
+  ],
+  browser_proxy: [
+    "Browser login requires direct access or HTTP / SOCKS5 without credentials.",
+    "浏览器登录需要直连或免密 HTTP / SOCKS5 代理。",
+  ],
+  browser_failed: [
+    "Could not open the isolated browser.",
+    "无法打开独立浏览器。",
+  ],
+  expired: ["Token expired. Sign in again.", "令牌已过期，请重新登录。"],
+  invalid_proxy: ["Invalid upstream proxy URL.", "上游代理地址无效。"],
+  invalid_settings: [
+    "Check port and concurrency limits.",
+    "请检查端口和并发限制。",
+  ],
+  invalid_account: ["Check account name and weight.", "请检查账号名称和权重。"],
+  invalid_model: [
+    "Use unique model IDs and a supported effort.",
+    "请使用唯一模型 ID 和支持的推理强度。",
+  ],
+  stale: ["Configuration changed. Preview again.", "配置已改变，请重新预览。"],
+  invalid_config: [
+    "Cannot safely edit this TOML file.",
+    "无法安全编辑此 TOML 文件。",
+  ],
+  stop_first: ["Stop the proxy before saving changes.", "保存前请停止代理。"],
+  start_first: ["Start the proxy first.", "请先启动代理。"],
+  test_failed: [
+    "Request failed. Check accounts and request logs.",
+    "请求失败，请检查账号和请求日志。",
+  ],
+  unsigned: [
+    "This build has no update signing key.",
+    "此版本未配置更新签名公钥。",
+  ],
+  signature: [
+    "Update download or verification failed.",
+    "更新下载或签名验证失败。",
+  ],
+  update_error: ["Release check failed.", "无法获取更新。"],
+  busy: ["Another operation is in progress.", "已有操作正在进行。"],
+  autostart: [
+    "Could not update Windows startup settings.",
+    "无法修改 Windows 启动设置。",
+  ],
+  cc_managed: [
+    "Check provider mode and import status.",
+    "请检查供应商模式和导入状态。",
+  ],
+};

@@ -1,20 +1,355 @@
 import { createRoot } from "react-dom/client";
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import {
+  LayoutDashboard,
+  Users,
+  ScrollText,
+  ChartNoAxesCombined,
+  Layers,
+  FlaskConical,
+  Unplug,
+  Settings as Gear,
+  Play,
+  Square,
+  ArrowDownToLine,
+  Power,
+  RefreshCw,
+  X,
+} from "lucide-react";
 import { Button } from "./components/ui/button";
+import { locale, errors } from "./i18n";
+import type { PageProps, Row, Status, Lang } from "./types";
+import { Dashboard, History } from "./pages/Telemetry";
+import { Accounts, Models, Settings, Playground } from "./pages/Manage";
+import { Integrations } from "./pages/Integrations";
 import mark from "./mark.svg";
 import "./theme.css";
+
 function App() {
-  const [running, set] = useState(false);
+  const [page, go] = useState(0),
+    [s, status] = useState<Status>(),
+    [rows, history] = useState<Row[]>([]),
+    [message, notice] = useState(""),
+    [update, setUpdate] = useState<string | null>(null);
+  const [pending, ask] = useState(""),
+    [working, busy] = useState(false),
+    [checking, check] = useState(false);
+  const timer = useRef<number>(0);
+  const lang = locale(s?.config.language ?? "system", navigator.language);
+  const t: Lang = (en, zh) => (lang === "zh" ? zh : en);
+  const notify = (msg: string) => {
+    clearTimeout(timer.current);
+    notice(msg);
+    timer.current = window.setTimeout(() => notice(""), 5500);
+  };
+  const error = (e: unknown) => {
+    const k = String(e);
+    if (k === "cancelled") return;
+    if (k === "confirm_local") {
+      ask("consent");
+      return;
+    }
+    notify(
+      errors[k]
+        ? t(...errors[k])
+        : t("Operation failed", "操作失败") + " · " + k.slice(0, 90),
+    );
+  };
+  const refresh = async () => status(await invoke<Status>("get_status"));
+  const load = async () => history(await invoke<Row[]>("metrics"));
+  const run: PageProps["run"] = async (name, args = {}, msg) => {
+    try {
+      await invoke(name, args);
+      await refresh();
+      if (name === "clear_logs") await load();
+      if (msg) notify(msg);
+      return true;
+    } catch (e) {
+      error(e);
+      return false;
+    }
+  };
+  async function updates(manual = false) {
+    check(true);
+    try {
+      const version = await invoke<string | null>("check_update");
+      setUpdate(version);
+      if (manual && !version) notify(t("Up to date", "已是最新版本"));
+    } catch (e) {
+      if (manual) error(e);
+    } finally {
+      check(false);
+    }
+  }
+  const latest = useRef({ error, refresh, load });
+  latest.current = { error, refresh, load };
   useEffect(() => {
-    invoke<boolean>("get_status").then(set);
+    const poll = () => latest.current.refresh().catch(latest.current.error);
+    const log = () => latest.current.load().catch(latest.current.error);
+    void poll();
+    void log();
+    void updates();
+    const clock = setInterval(poll, 2000),
+      cleanup = setInterval(log, 300000);
+    const listeners = [
+      listen("request-finished", () => {
+        void log();
+        void poll();
+      }),
+      listen<string>("notice", (e) => latest.current.error(e.payload)),
+      listen<string>("tray", (e) => ask(e.payload)),
+    ];
+    return () => {
+      clearInterval(clock);
+      clearInterval(cleanup);
+      listeners.forEach((l) => void l.then((off) => off()));
+    };
   }, []);
+  useEffect(() => {
+    document.documentElement.lang = lang;
+    document.querySelector("main")?.scrollTo(0, 0);
+  }, [lang, page]);
+  async function action(name: string, force?: boolean) {
+    if (!name) return;
+    if (
+      force === undefined &&
+      ((s?.active && name !== "start") || name === "update")
+    ) {
+      ask(name);
+      return;
+    }
+    ask("");
+    busy(true);
+    try {
+      if (name === "start" || name === "consent")
+        await run("start_bridge", { consent: name === "consent" });
+      else if (name === "stop") await run("stop_bridge", { force: !!force });
+      else
+        await run("finish", {
+          version: name === "update" ? update : null,
+          force: !!force,
+        });
+    } finally {
+      busy(false);
+    }
+  }
+  const nav = [
+    [LayoutDashboard, t("Dashboard", "仪表盘")],
+    [Users, t("Accounts", "账号")],
+    [ScrollText, t("Request logs", "请求日志")],
+    [ChartNoAxesCombined, t("Token usage", "Token 用量")],
+    [Layers, t("Models", "模型")],
+    [FlaskConical, t("API test", "API 测试")],
+    [Unplug, t("Integrations", "集成")],
+    [Gear, t("Settings", "设置")],
+  ] as const;
+  if (!s)
+    return (
+      <div className="splash">
+        <img width="56" src={mark} />
+        {message || "Smarter GPT"}
+      </div>
+    );
+  const props = { s, t, go, rows, run, error, notify };
   return (
-    <main>
-      <img width={44} src={mark} />
-      <h1>Smarter GPT</h1>
-      <Button disabled>{running ? "Running" : "Stopped"}</Button>
-    </main>
+    <div className="shell">
+      <aside>
+        <div className="brand">
+          <img src={mark} width={34} />
+          Smarter GPT
+        </div>
+        <nav>
+          {nav.map(([Icon, text], i) => (
+            <button
+              key={i}
+              className={page === i ? "selected" : ""}
+              aria-current={page === i ? "page" : undefined}
+              onClick={() => go(i)}
+            >
+              <Icon size={18} />
+              {text}
+            </button>
+          ))}
+        </nav>
+        <div className="foot">
+          <div className="line spread">
+            <small>
+              {s.portable ? t("Portable", "便携版") : t("Installed", "安装版")}{" "}
+              · {s.version}
+            </small>
+            <Button
+              title={t("Quit", "退出")}
+              variant="ghost"
+              size="icon"
+              onClick={() => action("quit")}
+            >
+              <Power />
+            </Button>
+          </div>
+        </div>
+      </aside>
+      <main>
+        <article>
+          <header className="line spread">
+            <h1>{nav[page][1]}</h1>
+            <div className="line">
+              {page !== 0 && (
+                <small className="line">
+                  <span className={"dot " + (s.running ? "live" : "")} />
+                  {s.running ? t("Running", "运行中") : t("Stopped", "已停止")}
+                </small>
+              )}
+              <Button
+                variant={s.running ? "outline" : "default"}
+                disabled={working}
+                onClick={() => action(s.running ? "stop" : "start")}
+              >
+                {s.running ? (
+                  <>
+                    <Square />
+                    {t("Stop proxy", "停止代理")}
+                  </>
+                ) : (
+                  <>
+                    <Play fill="currentColor" />
+                    {t("Start proxy", "启动代理")}
+                  </>
+                )}
+              </Button>
+            </div>
+          </header>
+          {update && (
+            <section className="line spread">
+              <h3>
+                {t("Update available", "有可用更新")} · {update}
+              </h3>
+              <Button
+                onClick={() =>
+                  s.portable
+                    ? run("integration", { action: "download" })
+                    : action("update")
+                }
+              >
+                <ArrowDownToLine />
+                {s.portable
+                  ? t("Download ZIP", "下载 ZIP")
+                  : t("Install update", "安装更新")}
+              </Button>
+            </section>
+          )}
+          {page === 0 && <Dashboard {...props} />}
+          <div hidden={page !== 1}>
+            <Accounts {...props} />
+          </div>
+          {(page === 2 || page === 3) && (
+            <History key={page} {...props} usage={page === 3} />
+          )}
+          {page === 4 && <Models {...props} />}
+          <div hidden={page !== 5}>
+            <Playground {...props} />
+          </div>
+          {page === 6 && <Integrations {...props} />}
+          {page === 7 && (
+            <>
+              <Settings {...props} />
+              <section className="line spread">
+                <div>
+                  <h2>Smarter GPT · {s.version}</h2>
+                  <p>
+                    {s.portable
+                      ? t(
+                          "Portable builds prompt for downloads.",
+                          "便携版提示下载更新。",
+                        )
+                      : t(
+                          "Installed builds require signed updates.",
+                          "安装版需要签名更新。",
+                        )}
+                  </p>
+                </div>
+                <Button disabled={checking} onClick={() => updates(true)}>
+                  <RefreshCw className={checking ? "animate-spin" : ""} />
+                  {t("Check updates", "检查更新")}
+                </Button>
+              </section>
+            </>
+          )}
+        </article>
+      </main>
+      {message && (
+        <div role="status" className="toast line">
+          {message}
+          <Button variant="ghost" size="icon" onClick={() => notice("")}>
+            <X />
+          </Button>
+        </div>
+      )}
+      {(pending || working) && (
+        <div
+          className="shade"
+          onKeyDown={(e) => {
+            if (e.key === "Escape") ask("");
+          }}
+        >
+          <section role="alertdialog" aria-modal="true">
+            <h2>
+              {working
+                ? t("Please wait…", "请稍候…")
+                : pending === "consent"
+                  ? t("Start without an API key?", "免密启动代理？")
+                  : pending === "update"
+                    ? t("Install signed update?", "安装签名更新？")
+                    : pending === "quit"
+                      ? t("Exit Smarter GPT?", "退出 Smarter GPT？")
+                      : t("Stop proxy?", "停止代理？")}
+            </h2>
+            {!working && (
+              <>
+                <p>
+                  {pending === "consent"
+                    ? t(
+                        "Any local process can send requests using your accounts. Set a key in Settings to restrict access.",
+                        "本机其他进程可通过你的账号发起请求。可在设置中启用密钥。",
+                      )
+                    : s.active
+                      ? t(
+                          "Requests are in progress. Cancelled requests may still incur usage.",
+                          "请求正在进行。取消后仍可能产生用量。",
+                        )
+                      : t(
+                          "The proxy will stop before installation.",
+                          "安装前将停止代理。",
+                        )}
+                </p>
+                <div className="line wrap">
+                  <Button
+                    variant="default"
+                    onClick={() => action(pending, false)}
+                  >
+                    {s.active
+                      ? t("Wait and continue", "等待完成并继续")
+                      : t("Continue", "继续")}
+                  </Button>
+                  {s.active > 0 && (
+                    <Button
+                      variant="destructive"
+                      onClick={() => action(pending, true)}
+                    >
+                      {t("Abort requests and continue", "终止请求并继续")}
+                    </Button>
+                  )}
+                  <Button autoFocus onClick={() => ask("")}>
+                    {t("Cancel", "取消")}
+                  </Button>
+                </div>
+              </>
+            )}
+          </section>
+        </div>
+      )}
+    </div>
   );
 }
 createRoot(document.getElementById("root")!).render(<App />);

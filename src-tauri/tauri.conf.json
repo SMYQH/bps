@@ -18,7 +18,8 @@
         "height": 770,
         "minWidth": 840,
         "minHeight": 580,
-        "center": true
+        "center": true,
+        "create": false
       }
     ],
     "security": {
@@ -42,6 +43,11 @@
         ],
         "displayLanguageSelector": true
       }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": ""
     }
   }
 }

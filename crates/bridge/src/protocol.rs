@@ -129,6 +129,17 @@ fn native_call(t: &V) -> Result<V> {
     )
 }
 pub fn prepare(src: &V, model: &str, default_effort: &str) -> Result<Prepared> {
+    if src.get("stream").is_some_and(|v| !v.is_boolean())
+        || src.get("model").is_some_and(|v| !v.is_string())
+        || src
+            .get("instructions")
+            .is_some_and(|v| !v.is_null() && !v.is_string())
+        || src
+            .get("tool_choice")
+            .is_some_and(|v| !v.is_null() && !v.is_string())
+    {
+        return Err(INVALID);
+    }
     if !src["previous_response_id"].is_null()
         || !matches!(field(src, "tool_choice"), "" | "none" | "auto")
         || src["tool_choice"].is_object()
@@ -338,6 +349,9 @@ impl Prepared {
             .remove("basispoints_replay_cursor");
         if kind.starts_with("response.function_call") || kind.starts_with("response.custom_tool") {
             return Ok(vec![]);
+        }
+        if field(&e["item"], "type").ends_with("_call") && !tool(&e["item"]) {
+            return Err(BAD);
         }
         if tool(&e["item"]) {
             if kind == "response.output_item.done" {

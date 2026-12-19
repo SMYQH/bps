@@ -19,3 +19,6 @@ futures-util.workspace=true
 httpdate="1"
 jsonschema={version="0.33",default-features=false}
 tokio-stream="0.1"
+
+[dev-dependencies]
+tempfile.workspace=true

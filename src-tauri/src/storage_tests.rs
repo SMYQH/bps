@@ -40,3 +40,28 @@ fn duplicate_requires_confirmation() {
             .contains("synthetic-token")
     );
 }
+
+#[test]
+fn interrupted_import_recovers_disabled_without_touching_bad_data() {
+    let dir = tempdir().unwrap();
+    let path = dir.path();
+    let id = uuid::Uuid::new_v4();
+    std::fs::create_dir(path.join("accounts")).unwrap();
+    let file = path.join("accounts").join(format!("{id}.json"));
+    std::fs::write(&file, r#"{"access_token":"synthetic"}"#).unwrap();
+    let s = Store::open(path.to_owned()).unwrap();
+    let rows = s.accounts().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0].enabled);
+    std::fs::write(&file, "broken").unwrap();
+    assert!(s.accounts().unwrap()[0].invalid);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "broken")
+}
+#[test]
+fn broken_database_never_replaced() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("smarter-gpt.db");
+    std::fs::write(&path, b"bad data").unwrap();
+    assert!(Store::open(dir.path().into()).is_err());
+    assert_eq!(std::fs::read(path).unwrap(), b"bad data");
+}

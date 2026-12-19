@@ -16,6 +16,22 @@ export const errors: Record<string, [string, string]> = {
     "密钥应使用不含空格的可打印 ASCII 字符。",
   ],
   oauth_timeout: ["Login timed out.", "登录超时。"],
+  invalid_callback: [
+    "Paste the full redirect URL for this login. The link is still active.",
+    "请粘贴本次登录的完整回调地址。当前登录链接仍然有效。",
+  ],
+  link_expired: [
+    "This sign-in link is no longer active. Generate a new one.",
+    "此登录链接已失效，请重新生成。",
+  ],
+  open_browser_failed: [
+    "Could not open the default browser. Copy the link to sign in.",
+    "无法打开默认浏览器。请复制链接登录。",
+  ],
+  copy_link_failed: [
+    "Select the link and press Ctrl+C to copy it.",
+    "请选择链接并按 Ctrl+C 复制。",
+  ],
   oauth_rejected: ["Authorization rejected.", "授权被拒绝。"],
   oauth_network: [
     "Cannot reach OAuth service. Check proxy settings.",

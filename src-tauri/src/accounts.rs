@@ -2,6 +2,7 @@ use super::*;
 use bridge::auth::{self, Browser};
 use std::{sync::Mutex, time::Duration};
 use tauri::{WebviewUrl, WebviewWindowBuilder};
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 #[tauri::command]
@@ -70,10 +71,69 @@ async fn browser(app: &tauri::AppHandle, proxy: &str, client: &reqwest::Client) 
     drop(window);
     flow.finish(client, &callback).await
 }
+type BrowserReturn = (Browser, String);
+
+#[derive(Default)]
+pub struct Login {
+    token: CancellationToken,
+    link: Option<(Browser, oneshot::Sender<BrowserReturn>)>,
+}
+impl Login {
+    fn with_link() -> (Self, oneshot::Receiver<BrowserReturn>) {
+        let (tx, rx) = oneshot::channel();
+        (
+            Self {
+                link: Some((Browser::new(), tx)),
+                ..Self::default()
+            },
+            rx,
+        )
+    }
+
+    fn link_url(&self) -> Result<&reqwest::Url> {
+        self.link
+            .as_ref()
+            .map(|(flow, _)| &flow.url)
+            .ok_or("link_expired")
+    }
+
+    fn submit(&mut self, callback: String) -> Result<()> {
+        let returned = callback.trim();
+        let (flow, _) = self.link.as_ref().ok_or("link_expired")?;
+        // Invalid input leaves the current link available for another paste.
+        flow.code(returned).map_err(|_| "invalid_callback")?;
+        let (flow, tx) = self.link.take().ok_or("link_expired")?;
+        tx.send((flow, returned.to_owned()))
+            .map_err(|_| "link_expired")
+    }
+
+    fn cancel(&mut self) {
+        self.token.cancel();
+        self.link = None;
+    }
+}
+
+#[tauri::command]
+pub fn open_login_link(d: State<Desktop>) -> Result<()> {
+    let slot = d.login.lock().unwrap();
+    let url = slot.as_ref().ok_or("link_expired")?.link_url()?;
+    integrations::open_url(url.as_str()).map_err(|_| "open_browser_failed")
+}
+
+#[tauri::command]
+pub fn submit_login_link(d: State<Desktop>, callback: String) -> Result<()> {
+    d.login
+        .lock()
+        .unwrap()
+        .as_mut()
+        .ok_or("link_expired")?
+        .submit(callback)
+}
+
 #[tauri::command]
 pub fn cancel_login(d: State<Desktop>) {
-    if let Some(t) = d.login.lock().unwrap().as_ref() {
-        t.cancel()
+    if let Some(login) = d.login.lock().unwrap().as_mut() {
+        login.cancel()
     }
 }
 #[tauri::command]
@@ -82,13 +142,20 @@ pub async fn login(
     d: State<'_, Desktop>,
     method: String,
 ) -> Result<Option<String>> {
-    let token = CancellationToken::new();
+    let (active, link) = if matches!(method.as_str(), "default" | "link") {
+        let (active, rx) = Login::with_link();
+        let url = active.link_url()?.to_string();
+        (active, Some((url, rx)))
+    } else {
+        (Login::default(), None)
+    };
+    let token = active.token.clone();
     {
         let mut slot = d.login.lock().unwrap();
         if slot.is_some() || d.pending.lock().unwrap().is_some() {
             return Err("busy");
         }
-        *slot = Some(token.clone())
+        *slot = Some(active)
     }
     let flow = async {
         if method == "import" {
@@ -108,6 +175,15 @@ pub async fn login(
         }
         let proxy = d.store.lock().unwrap().secrets()?.proxy;
         let client = bridge::client(&proxy)?;
+        if let Some((url, rx)) = link {
+            app.emit_to("main", "login-link", &url)
+                .map_err(|_| "link_expired")?;
+            if method == "default" && integrations::open_url(&url).is_err() {
+                let _ = app.emit_to("main", "notice", "open_browser_failed");
+            }
+            let (flow, callback) = rx.await.map_err(|_| "cancelled")?;
+            return flow.finish(&client, &callback).await;
+        }
         match method.as_str() {
             "device" => {
                 auth::device(&client, |code| {
@@ -119,9 +195,16 @@ pub async fn login(
             _ => Err("invalid_oauth"),
         }
     };
-    let result = tokio::select! {_=token.cancelled()=>Err("cancelled"),r=tokio::time::timeout(Duration::from_secs(900),flow)=>r.unwrap_or(Err("oauth_timeout"))};
+    let result = tokio::select! {
+        biased;
+        _ = token.cancelled() => Err("cancelled"),
+        r = tokio::time::timeout(Duration::from_secs(900),flow) => r.unwrap_or(Err("oauth_timeout"))
+    };
     let mut slot = d.login.lock().unwrap();
     *slot = None;
+    if token.is_cancelled() {
+        return Err("cancelled");
+    }
     let value = result?;
     let duplicate = d.store.lock().unwrap().duplicate(&value)?;
     if let Some(id) = &duplicate {
@@ -140,4 +223,52 @@ pub fn confirm_login(d: State<Desktop>, replace: bool) -> Result<()> {
         d.reload()?
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+    fn callback(url: &reqwest::Url) -> String {
+        let state = url.query_pairs().find(|(key, _)| key == "state").unwrap().1;
+        format!("{}?code=synthetic&state={state}", auth::REDIRECT)
+    }
+    #[test]
+    fn browser_link_is_bound_to_one_login_and_one_submission() {
+        let (mut login, rx) = Login::with_link();
+        let url = login.link_url().unwrap().clone();
+        assert_eq!(url.host_str(), Some("auth.openai.com"));
+        assert!(url
+            .query_pairs()
+            .any(|(k, v)| k == "code_challenge_method" && v == "S256"));
+        assert!(!url.query_pairs().any(|(k, _)| k == "code_verifier"));
+        let other = Browser::new();
+        assert_ne!(url, other.url);
+        assert_eq!(login.submit(callback(&other.url)), Err("invalid_callback"));
+        let valid = callback(&url);
+        assert_eq!(
+            login.submit(format!("{valid}&code=two")),
+            Err("invalid_callback")
+        );
+        assert_eq!(
+            login.submit(format!("{valid}#secret")),
+            Err("invalid_callback")
+        );
+        assert_eq!(login.submit(format!("  {valid}  ")), Ok(()));
+        assert!(login.link_url().is_err());
+        assert!(login.submit(valid).is_err());
+        let (flow, returned) = rx.blocking_recv().unwrap();
+        assert_eq!(flow.code(&returned).unwrap(), "synthetic");
+    }
+    #[test]
+    fn cancelling_browser_link_prevents_exchange() {
+        let (mut login, mut rx) = Login::with_link();
+        let returned = callback(login.link_url().unwrap());
+        login.cancel();
+        assert!(login.link_url().is_err());
+        assert!(login.submit(returned).is_err());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
+    }
 }

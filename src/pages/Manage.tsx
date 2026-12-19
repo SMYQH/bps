@@ -12,8 +12,12 @@ import {
 } from "../types";
 import {
   AppWindow,
+  Copy,
+  ExternalLink,
   FileUp,
   Fingerprint,
+  Globe,
+  Link2,
   Plus,
   Save,
   Star,
@@ -112,6 +116,8 @@ function AccountRow({ a, s, run, t }: PageProps & { a: Account }) {
 export function Accounts(props: PageProps) {
   const { s, t, error, run, notify } = props;
   const [pending, setPending] = useState(""),
+    [link, setLink] = useState(""),
+    [submitting, setSubmitting] = useState(false),
     [code, setCode] = useState("");
   useEffect(() => {
     const off = listen<string>("device-code", (e) => setCode(e.payload));
@@ -122,7 +128,13 @@ export function Accounts(props: PageProps) {
   async function login(method: string) {
     setPending(method);
     setCode("");
+    let unlisten: (() => void) | undefined;
     try {
+      if (method === "default" || method === "link") {
+        unlisten = await listen<string>("login-link", (e) =>
+          setLink(e.payload),
+        );
+      }
       const duplicate = await invoke<string | null>("login", { method });
       if (duplicate) {
         const name = s.accounts.find((a) => a.id === duplicate)?.label;
@@ -143,8 +155,25 @@ export function Accounts(props: PageProps) {
     } catch (e) {
       error(e);
     } finally {
+      unlisten?.();
+      setLink("");
+      setSubmitting(false);
       setPending("");
       setCode("");
+    }
+  }
+  async function submitLink(form: HTMLFormElement) {
+    const input = form.elements.namedItem("callback") as HTMLInputElement;
+    const callback = input.value.trim();
+    input.value = "";
+    if (!callback || submitting) return;
+    setSubmitting(true);
+    try {
+      await invoke("submit_login_link", { callback });
+    } catch (e) {
+      setSubmitting(false);
+      error(e);
+      input.focus();
     }
   }
   return (
@@ -170,31 +199,119 @@ export function Accounts(props: PageProps) {
             <AppWindow />
             {t("Isolated browser", "独立浏览器登录")}
           </Button>
+          <Button disabled={!!pending} onClick={() => login("default")}>
+            <Globe />
+            {t("Default browser", "默认浏览器登录")}
+          </Button>
+          <Button disabled={!!pending} onClick={() => login("link")}>
+            <Link2 />
+            {t("Generate link", "生成登录链接")}
+          </Button>
           <Button disabled={!!pending} onClick={() => login("import")}>
             <FileUp />
             {t("Import OAuth JSON", "导入 OAuth JSON")}
           </Button>
         </div>
-        {pending && (
-          <div className="notice line">
-            {code ? (
+        {link ? (
+          <div className="notice">
+            <h3>{t("Browser sign-in", "浏览器授权")}</h3>
+            <p>
+              {t(
+                "This link expires in 15 minutes. Keep the link and redirect URL private.",
+                "登录链接 15 分钟内有效。请勿分享登录链接或回调地址。",
+              )}
+            </p>
+            {!submitting && (
               <>
-                <code>{code}</code>
-                <Button
-                  onClick={() => run("integration", { action: "device" })}
-                >
-                  {t("Open sign-in page", "打开登录页面")}
-                </Button>
+                <div className="line wrap">
+                  <input
+                    className="flex-1 min-w-40"
+                    readOnly
+                    value={link}
+                    aria-label={t("Sign-in link", "登录链接")}
+                    onFocus={(e) => e.target.select()}
+                  />
+                  <Button
+                    onClick={() =>
+                      navigator.clipboard
+                        .writeText(link)
+                        .then(() =>
+                          notify(t("Sign-in link copied", "已复制登录链接")),
+                        )
+                        .catch(() => error("copy_link_failed"))
+                    }
+                  >
+                    <Copy />
+                    {t("Copy link", "复制链接")}
+                  </Button>
+                  <Button onClick={() => run("open_login_link")}>
+                    <ExternalLink />
+                    {t("Open default browser", "打开默认浏览器")}
+                  </Button>
+                </div>
+                <p>
+                  {t(
+                    "After approval, paste the full bps.openai.com redirect URL from the browser address bar. If the address disappears, cancel and use device code login.",
+                    "授权后，粘贴浏览器地址栏中完整的 bps.openai.com 回调地址。若地址已消失，请取消并使用设备码登录。",
+                  )}
+                </p>
               </>
-            ) : (
-              t("Waiting for authorization…", "等待授权…")
             )}
-            {pending !== "import" && (
-              <Button onClick={() => run("cancel_login")}>
+            <form
+              className="line wrap"
+              autoComplete="off"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void submitLink(e.currentTarget);
+              }}
+            >
+              {submitting ? (
+                <span>{t("Completing sign-in…", "正在完成登录…")}</span>
+              ) : (
+                <>
+                  <input
+                    className="flex-1 min-w-40"
+                    type="password"
+                    name="callback"
+                    autoComplete="off"
+                    spellCheck={false}
+                    required
+                    maxLength={16384}
+                    placeholder={t("Paste redirect URL", "粘贴完整回调地址")}
+                    aria-label={t("Redirect URL", "回调地址")}
+                  />
+                  <Button type="submit" variant="default">
+                    {t("Finish sign-in", "完成登录")}
+                  </Button>
+                </>
+              )}
+              <Button type="button" onClick={() => run("cancel_login")}>
                 {t("Cancel", "取消")}
               </Button>
-            )}
+            </form>
           </div>
+        ) : (
+          pending && (
+            <div className="notice line">
+              {code ? (
+                <>
+                  <code>{code}</code>
+                  <Button
+                    onClick={() => run("integration", { action: "device" })}
+                  >
+                    {t("Open sign-in page", "打开登录页面")}
+                  </Button>
+                </>
+              ) : (
+                t("Waiting for authorization…", "等待授权…")
+              )}
+              {pending !== "import" && (
+                <Button onClick={() => run("cancel_login")}>
+                  {t("Cancel", "取消")}
+                </Button>
+              )}
+            </div>
+          )
         )}
         <p>
           {t(

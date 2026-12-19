@@ -6,13 +6,19 @@ Smarter GPT is a Windows x64 desktop bridge for Codex. It accepts local Response
 
 Install the NSIS package or extract the entire portable ZIP into a writable directory. Windows needs the Microsoft Edge WebView2 Runtime. Keep the portable marker and any bundled WebView2 loader alongside the executable.
 
-1. Open **Accounts**. Use device authorization, the isolated WebView2 sign-in window, or an authorized BPS OAuth JSON file. Sign in again to renew expired credentials. Confirm replacement when the same account is detected.
+1. Open **Accounts**. Use device authorization, the isolated WebView2 sign-in window, your default browser, a generated sign-in link or an authorized BPS OAuth JSON file. Sign in again to renew expired credentials. Confirm replacement when the same account is detected.
 2. Check **Models**. Put your default model first. Adjust the allowed accounts and reasoning effort for each model. The initial model IDs are examples from this repository. Upstream access depends on your account.
 3. Open **Settings** to configure the port, concurrency, optional Bearer key, upstream proxy, language and Windows startup. Stop the proxy before changing settings or models.
 4. Select **Start proxy**. The default endpoint is `POST http://127.0.0.1:8790/v1/responses`. Use `http://127.0.0.1:8790/v1` as the client base URL.
 5. Configure **Integrations**. Use **API test** to send a real prompt only when ready to consume account usage.
 
 The proxy starts manually. Closing the window keeps it in the tray. Exit from the tray or sidebar. During active requests you can wait, cancel requests or abandon the operation. Cancellation cannot undo upstream usage.
+
+## Browser sign-in
+
+Select **Default browser** to generate a link and open it immediately, or **Generate link** to copy it or open it later. Complete authorization within 15 minutes. BPS redirects to its own HTTPS callback. Copy the entire redirect URL from the browser address bar, paste it into the masked field in Smarter GPT and select **Finish sign-in**. Keep both URLs private. If the redirect URL disappears, cancel and use **Device code** or **Isolated browser**.
+
+The default browser uses its own network settings. Smarter GPT uses the configured proxy for token exchange. The PKCE verifier stays in Rust memory. Cancellation, timeout and successful submission invalidate the pending link in the app.
 
 ## Accounts and privacy
 

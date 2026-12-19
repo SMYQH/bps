@@ -140,7 +140,7 @@ pub struct Desktop {
     pub portable: bool,
     pub test_id: String,
     pub testing: Mutex<Option<CancellationToken>>,
-    pub login: Mutex<Option<CancellationToken>>,
+    pub login: Mutex<Option<accounts::Login>>,
     pub pending: Mutex<Option<(Value, String)>>,
 }
 impl Desktop {

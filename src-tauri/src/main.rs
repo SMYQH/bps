@@ -140,6 +140,8 @@ fn main() {
             cancel_test,
             playground,
             login,
+            open_login_link,
+            submit_login_link,
             cancel_login,
             confirm_login,
             edit_account,

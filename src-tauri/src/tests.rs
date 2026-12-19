@@ -52,3 +52,26 @@ fn portable_download_only() {
     assert!(!updater::can_install(true, Some("key")));
     assert!(!updater::can_install(false, None));
 }
+
+#[test]
+#[ignore = "requires an isolated signed package under target/signing-test"]
+fn tampered_update_rejected() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use minisign_verify::{PublicKey, Signature};
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/signing-test");
+    let manifest: Value =
+        serde_json::from_slice(&std::fs::read(folder.join("latest.json")).unwrap()).unwrap();
+    let encoded = manifest["platforms"]["windows-x86_64"]["signature"]
+        .as_str()
+        .unwrap();
+    let decode = |s: &str| String::from_utf8(STANDARD.decode(s.trim()).unwrap()).unwrap();
+    let sig = Signature::decode(&decode(encoded)).unwrap();
+    let key = PublicKey::decode(&decode(
+        &std::env::var("SMARTER_GPT_UPDATE_PUBKEY").unwrap(),
+    ))
+    .unwrap();
+    let mut bytes = std::fs::read(folder.join("Smarter-GPT-x64-setup.exe")).unwrap();
+    key.verify(&bytes, &sig, true).unwrap();
+    bytes[1] ^= 1;
+    assert!(key.verify(&bytes, &sig, true).is_err())
+}

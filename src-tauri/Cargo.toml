@@ -28,3 +28,7 @@ futures-util.workspace=true
 semver="1"
 fs2="0.4"
 axum="0.8"
+
+[dev-dependencies]
+minisign-verify="0.3"
+base64="0.22"

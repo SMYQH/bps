@@ -1,104 +1,72 @@
-# bps
+# Smarter GPT
 
-将本机的 Responses API 请求转换为 ChatGPT Excel / Basispoints（BPS）请求的 Go 命令行桥接器。客户端通过 HTTP 发送请求、通过 SSE 接收事件；桥接器通过 WebSocket 连接 BPS 上游。
+Smarter GPT is a Windows x64 desktop bridge for Codex. It accepts local Responses requests and opens a new BPS WebSocket for each generation. This is an independent project. BPS is an internal service. OAuth policies, model access and protocol behavior can change.
 
-```text
-Responses 客户端 → http://127.0.0.1:8790/v1/responses → BPS WebSocket
-```
+## Run
 
-本仓库只发布独立 CLI，不包含 CPA 插件或管理服务。BPS 属于产品内部接口，本项目并非 OpenAI 官方项目；接口、授权方式和模型权限可能变化，代码可构建不代表目前的上游请求一定成功。
+Install the NSIS package or extract the entire portable ZIP into a writable directory. Windows needs the Microsoft Edge WebView2 Runtime. Keep the portable marker and any bundled WebView2 loader alongside the executable.
 
-## 快速开始
+1. Open **Accounts**. Use device authorization, the isolated WebView2 sign-in window, or an authorized BPS OAuth JSON file. Sign in again to renew expired credentials. Confirm replacement when the same account is detected.
+2. Check **Models**. Put your default model first. Adjust the allowed accounts and reasoning effort for each model. The initial model IDs are examples from this repository. Upstream access depends on your account.
+3. Open **Settings** to configure the port, concurrency, optional Bearer key, upstream proxy, language and Windows startup. Stop the proxy before changing settings or models.
+4. Select **Start proxy**. The default endpoint is `POST http://127.0.0.1:8790/v1/responses`. Use `http://127.0.0.1:8790/v1` as the client base URL.
+5. Configure **Integrations**. Use **API test** to send a real prompt only when ready to consume account usage.
 
-安装 Go 1.26.0 或更高版本，进入本目录构建：
+The proxy starts manually. Closing the window keeps it in the tray. Exit from the tray or sidebar. During active requests you can wait, cancel requests or abandon the operation. Cancellation cannot undo upstream usage.
 
-```bash
-go build -o bps ./cmd/bps
-```
+## Accounts and privacy
 
-以下示例使用本机 `10808` 代理端口，请替换成自己的代理地址。先完成独立 BPS 授权，默认使用设备码登录：
+- Local authentication defaults to off. Other local processes can then use your accounts. The server only binds IPv4 loopback and rejects requests carrying browser origin headers.
+- Credentials are plaintext JSON under `accounts`. The local key and upstream proxy live in `secrets.json`. The app restricts its data directory to the current Windows user. Copying that directory also copies credentials and full Codex configuration backups.
+- Installed data lives under `%LOCALAPPDATA%\Smarter GPT`. Portable data lives in `data` beside the executable. Each directory has its own instance lock. A failed directory check stops startup.
+- SQLite stores settings, account labels and request metadata. Logs expire after seven days. Clearing logs also clears token totals. Missing upstream usage stays unknown. Prompts, responses and session identifiers are excluded from request logs.
+- No automatic token refresh. The app never imports Codex login state. Use the separate BPS credential format shown in [oauth.example.json](oauth.example.json). A declared lifetime requires a fixed acquisition time or an absolute expiry.
+- Set a direct connection or an HTTP, HTTPS, SOCKS5 or SOCKS5H proxy. Browser sign-in supports direct access, HTTP or SOCKS5 without proxy credentials. Device authorization uses the app proxy for the OAuth requests and the default browser for manual approval.
 
-```bash
-./bps --login --proxy http://127.0.0.1:10808
-```
+## Routing and protocol
 
-终端显示设备码并打开授权页面，由你完成登录与确认。默认保存到 `~/.bps/oauth.json`；若文件已存在，程序拒绝覆盖，可用 `--auth` 指定另一个文件。程序不会自动读取或修改 Codex 的授权文件。
+New sessions use smooth weighted round robin with weights from 1 to 100. The bridge recognizes `Session-Id`, `session_id` and `Thread-Id` in that order. Missing identifiers cause independent assignment. In-memory bindings expire after 30 idle minutes and are bounded to 16,384 sessions.
 
-也可以使用普通浏览器授权，无需输入设备码。需要已安装 Chrome、Chromium 或 Edge：
+Existing sessions keep their account while eligible. Disabled, invalid, expired, cooling, full or model-ineligible accounts are skipped. A replacement becomes the preferred account. Each account defaults to four concurrent requests. The bridge can try another eligible account during the WebSocket handshake. It never retries after attempting to submit a generation.
 
-```bash
-./bps --login --login-method browser \
-  --auth "$HOME/.bps/browser-oauth.json" \
-  --proxy http://127.0.0.1:10808
-```
+Send expanded history and set `stream` to true for SSE. Text, HTTPS images, client function and custom tools, and locally validated structured output are supported. The bridge never executes client tools. Hosted tools, base64 images and `previous_response_id` are unsupported. Use the models page to add the exact model IDs requested by clients.
 
-程序打开独立的临时浏览器窗口，由你完成登录、验证码和授权；成功后自动保存凭据。它不读取已有 Chrome、Excel 或 Codex 的登录信息，结束时关闭本次窗口并清理临时 profile。无法自动找到浏览器时，用 `--browser-path` 指定其可执行文件路径。浏览器模式仅支持无用户名密码的代理；带认证的上游代理需先通过本地转发使用。
+## Codex
 
-无桌面的 Linux 使用设备码模式加 `--no-browser`，在其他电脑打开终端输出的网址完成授权。`--login-method browser` 不支持 `--no-browser`。详细步骤见 [独立授权](docs/USAGE.md#2-独立授权)。
+Direct mode previews the managed settings in `CODEX_HOME/config.toml` or the user's `.codex/config.toml`. Confirm to save a full backup, update the dedicated `smarter_gpt` provider and select the default model. Restore also replaces the entire file. Review conflict warnings first. With local authentication enabled, supply `SMARTER_GPT_API_KEY` to the Codex process. Restart Codex after applying changes.
 
-启动桥接器，保持该终端运行：
+CC Switch mode disables direct writes. Confirm that the provider is absent before importing. Complete confirmation and selection inside CC Switch. The deep link carries a placeholder. Enter any required local key directly in CC Switch. The [provider importer](https://github.com/farion1231/cc-switch/blob/main/src-tauri/src/deeplink/provider.rs) generates a new Codex provider ID. Edit existing entries there to update them. Reset the import guard only after cancellation or removal.
 
-```bash
-./bps --proxy http://127.0.0.1:10808
-```
+## Develop and verify
 
-若登录时指定了另一个 OAuth 文件，启动时也需指定同一个 `--auth` 路径。
-
-在另一终端调用本地接口。将 `YOUR_MODEL` 换成该账号实际有权使用的模型：
-
-```bash
-curl -N http://127.0.0.1:8790/v1/responses \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"YOUR_MODEL","input":"只回复 OK","stream":true,"reasoning":{"effort":"medium"}}'
-```
-
-本地接口仅监听回环地址，不要求客户端提供 API Key。它返回流式事件；应检查最终事件和内容，HTTP 连接成功不等于生成成功。
-
-## 6.2 模型
-
-CLI `0.4.0` 为 `gpt-6.2-astra` 和 `gpt-6.2-sol` 增加独立的推理强度处理。模型 ID 原样发送，不设置别名，也不会在上游失败后换成其他模型。例如：
-
-```bash
-curl -N http://127.0.0.1:8790/v1/responses \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"gpt-6.2-sol","input":"只回复 OK","stream":true,"reasoning":{"effort":"medium"}}'
-```
-
-使用 `gpt-6.2-astra` 时替换示例中的模型 ID 即可。这两个模型的 `low`、`medium`、`high`、`xhigh`、`max` 原样发送，省略强度时使用 `medium`；`ultra` 会被拒绝，需要最高档时请显式填写 `max`。兼容值映射及其他模型行为见 [请求与会话](docs/USAGE.md#4-请求与会话)。
-
-本次验证覆盖本地转换与 mock WebSocket 转发，未执行真实上游验收。账号能否使用这两个模型、BPS 是否接受 `max`，仍需以实际请求结果为准；上游不支持时返回错误，不自动降低强度。
-
-## 使用范围
-
-- 支持 Responses 文本输入、客户端工具调用转换，以及上游事件到本地 SSE 的转换。
-- 每个进程使用一份独立 OAuth 文件；没有多账号管理界面、账号轮询或模型列表接口。
-- 使用固定 task 槽位池：默认每账号并发 `4`、等待队列 `64`、排队及上游启动等待预算 `30s`。这些是本地配置，不代表上游允许的并发。
-- 可选 `--upstream-rps` 分别限制每账号的 WebSocket 拨号和 `response.create` 启动速率，默认 `0`（关闭限速，仍保留并发限制）。握手安全重试也计入拨号限制。
-- 每次请求自带完整上下文，不跨客户端追加历史；不支持 `previous_response_id`。复用 task 槽位不会复用调用方的对话历史。
-- task 身份保存在 `~/.bps/local-state`，重启沿用；同一状态目录同时只允许一个服务进程使用。
-- 独立 CLI 的图片输入使用 HTTPS 图片 URL；不提供内联图片的公开托管地址。
-- 不执行 Excel 工作簿操作，不提供上游托管的搜索、文件搜索或图像生成工具。
-- OAuth 文件可保存 Access Token、Refresh Token 和有效期等元数据，但 **CLI 不自动使用 Refresh Token 刷新授权**。登录完成和 `--check` 均不验证真实生成权限。
-
-Windows 构建使用 `go build -o bps.exe ./cmd/bps`。登录和启动时都显式指定本地代理。
+Use Windows x64, Rust stable with a native linker, WebView2, Node.js 24, pnpm 11 and PowerShell 7. Python 3.13 runs the source boundary check. The desktop build, CI and release packages are independent of Go. Existing Go sources and old launcher scripts are retained as protocol references.
 
 ```powershell
-.\bps.exe --login --proxy http://127.0.0.1:10808
-.\bps.ps1 -Proxy http://127.0.0.1:10808
+pnpm install --frozen-lockfile
+pnpm tauri dev
 ```
 
-完整参数、上下文示例及故障排查见 [使用说明](docs/USAGE.md)。上游只支持 `ws`；`--upstream-transport sse` 会被拒绝，本地 Responses 接口仍返回 SSE。
-
-## 升级与状态目录
-
-停止旧进程后替换二进制，保留原 OAuth 文件和 `--state-dir` 目录。首次启动会创建 `task.key` 与 `owner.lock`；后续重启请沿用它们，不要把该目录当作缓存清理。状态目录不保存 OAuth 凭据或对话历史。
-
-需要同时启动多个实例时，为每个实例指定不同的 `--addr` 和独立的 `--state-dir`。并发和限速均在各进程内生效，不会跨进程合并。同一个状态目录被占用时，新进程会明确拒绝启动。
-
-例如，在默认并发下启用每秒两次的启动限制：
-
-```bash
-./bps --proxy http://127.0.0.1:10808 --upstream-rps 2
+```powershell
+pnpm test
+pnpm build
+cargo fmt --all --check
+cargo test --workspace --locked
+python scripts/check-standalone-boundary.py
+pwsh -File scripts/package-windows.ps1
+pwsh -File tests/release.ps1
 ```
 
-`scripts/package.sh` 仅构建 `./cmd/bps`。发布包附带使用文档和占位凭据示例，Windows 版另附启动脚本。
+Optional checks with an installed Codex use an isolated temporary home and synthetic loopback servers.
+
+```powershell
+python tests/codex_probe.py
+cargo test -p bridge --test responses installed_codex_roundtrip -- --ignored
+```
+
+## Release
+
+The packaging script builds the current-user NSIS installer and portable ZIP in `release`. Packaging starts from an explicit file list. Use a clean release directory for each build.
+
+For production updates, supply `SMARTER_GPT_UPDATE_PUBKEY`, `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` through the release environment. Keep the private key outside the repository. A signed build also produces `latest.json` and the installer signature. Release files must retain their names under the matching `v<version>` tag in `SMYQH/bps`. The workflow uploads build artifacts only. Publishing is separate.
+
+The installed build verifies the download before installation. Builds without a public key disable in-app installation. Portable builds check GitHub Releases and offer the download page. Update signatures are separate from Windows Authenticode signing.

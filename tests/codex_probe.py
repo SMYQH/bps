@@ -39,4 +39,3 @@ stream_max_retries = 0
         assert events==[('/v1/responses',True,key,None)] and result.returncode==0
         events.clear()
     server.shutdown()
-

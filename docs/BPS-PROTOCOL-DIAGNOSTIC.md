@@ -12,7 +12,7 @@
 go build -o bps ./cmd/bps
 ./bps --protocol-diagnostic \
   --auth "$HOME/.bps/oauth.json" \
-  --proxy http://127.0.0.1:7890 \
+  --proxy http://127.0.0.1:10808 \
   --diagnostic-output ./bps-protocol-diagnostic.json
 ```
 
@@ -21,7 +21,7 @@ go build -o bps ./cmd/bps
 ```bash
 ./bps --protocol-diagnostic \
   --auth "$HOME/.bps/oauth.json" \
-  --proxy http://127.0.0.1:7890 \
+  --proxy http://127.0.0.1:10808 \
   --diagnostic-model gpt-6.2-sol \
   --diagnostic-effort medium \
   --diagnostic-output ./bps-protocol-diagnostic-6.2.json
@@ -81,7 +81,7 @@ go build -o bps ./cmd/bps
 ```bash
 ./bps --login \
   --auth "$HOME/.bps/oauth-diagnostic-new.json" \
-  --proxy http://127.0.0.1:7890
+  --proxy http://127.0.0.1:10808
 ```
 
 在浏览器中由账号持有人完成授权后，再用该新路径运行诊断，并选择新的报告路径。登录成功只表示取得凭据，不代表 BPS 生成权限已验证；原 OAuth 文件和已有报告均不会被覆盖。

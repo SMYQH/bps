@@ -40,7 +40,7 @@ type Config struct {
 	// ToolsVersion optionally pins metadata.bps_tools_version_id. Empty lets
 	// the server choose; captured version IDs are not hardcoded.
 	ToolsVersion string
-	// ProxyURL routes outbound traffic, e.g. http://127.0.0.1:7890. Empty
+	// ProxyURL routes outbound traffic, e.g. http://127.0.0.1:10808. Empty
 	// means direct.
 	ProxyURL string
 	// Verbose logs each request line, never prompt content or tokens.

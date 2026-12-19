@@ -27,7 +27,7 @@ go build -o bps.exe ./cmd/bps
 ### 设备码登录
 
 ```bash
-./bps --login --proxy http://127.0.0.1:7890
+./bps --login --proxy http://127.0.0.1:10808
 ```
 
 终端输出登录地址和设备码，并尝试打开浏览器。由你在浏览器完成授权，程序最多等待 15 分钟。也可显式添加 `--login-method device`。
@@ -35,7 +35,7 @@ go build -o bps.exe ./cmd/bps
 无桌面 Linux 或需要在另一台电脑完成授权时：
 
 ```bash
-./bps --login --no-browser --proxy http://127.0.0.1:7890
+./bps --login --no-browser --proxy http://127.0.0.1:10808
 ```
 
 在自己的电脑打开终端输出的网址并输入设备码，保持服务器上的命令运行，等待凭据保存完成。
@@ -47,7 +47,7 @@ go build -o bps.exe ./cmd/bps
 ```bash
 ./bps --login --login-method browser \
   --auth "$HOME/.bps/browser-oauth.json" \
-  --proxy http://127.0.0.1:7890
+  --proxy http://127.0.0.1:10808
 ```
 
 程序使用独立临时 profile 打开授权页面，由你输入账号、密码或验证码，选择工作区并确认授权。它通过 PKCE 完成独立授权，自动捕获本次授权回调并保存凭据，不需要设备码，也不需要安装或打开 Excel。当前仅支持授权站点内的登录流程；Google、Microsoft 等需要跳转到外部站点的第三方 SSO 请使用设备码方式。
@@ -60,7 +60,7 @@ go build -o bps.exe ./cmd/bps
 ./bps --login --login-method browser \
   --browser-path /usr/bin/chromium \
   --auth "$HOME/.bps/browser-oauth.json" \
-  --proxy http://127.0.0.1:7890
+  --proxy http://127.0.0.1:10808
 ```
 
 `--browser-path` 应指向本机实际安装的浏览器可执行文件。通过 `--proxy` 或 `BPS_PROXY` 指定代理后，浏览器和 Token 交换使用该代理；两者均未配置时，浏览器授权全流程直连，不自动推断系统代理。浏览器模式仅接受不含用户名密码的 HTTP、HTTPS 或 SOCKS 代理 URL。需要使用带认证的上游代理时，先配置本机代理转发，再把本机无认证地址传给 CLI。
@@ -71,7 +71,7 @@ OAuth 文件路径的优先级为：`--auth` 参数、`BPS_AUTH_FILE` 环境变�
 
 ```bash
 ./bps --login --auth "$HOME/.bps/account-2.json" \
-  --proxy http://127.0.0.1:7890
+  --proxy http://127.0.0.1:10808
 ```
 
 登录命令不会覆盖已存在的文件。请保管好授权文件，不要提交到代码仓库或公开分享。
@@ -94,13 +94,13 @@ OAuth 文件路径的优先级为：`--auth` 参数、`BPS_AUTH_FILE` 环境变�
 启动默认端口 `127.0.0.1:8790`：
 
 ```bash
-./bps --proxy http://127.0.0.1:7890
+./bps --proxy http://127.0.0.1:10808
 ```
 
 或通过环境变量指定代理：
 
 ```bash
-BPS_PROXY=http://127.0.0.1:7890 ./bps
+BPS_PROXY=http://127.0.0.1:10808 ./bps
 ```
 
 `--proxy` 优先于环境变量，支持 `http`、`https`、`socks5`、`socks5h` 地址。浏览器授权模式另要求代理 URL 不含用户名密码。登录和运行服务是两个独立命令，需要分别配置代理；代理地址不会因为一次登录而自动成为后续启动的配置。需要固定代理出口时，请在这两个命令中都显式指定。
@@ -110,19 +110,19 @@ BPS_PROXY=http://127.0.0.1:7890 ./bps
 ```bash
 ./bps --auth "$HOME/.bps/account-2.json" \
   --addr 127.0.0.1:8791 --state-dir "$HOME/.bps/account-2-state" \
-  --proxy http://127.0.0.1:7890
+  --proxy http://127.0.0.1:10808
 ```
 
 服务只允许绑定回环地址，不接受 `0.0.0.0`。本地端点没有 API Key 校验，应在可信的本机环境使用。按 `Ctrl+C` 停止服务。多个实例必须使用不同的监听地址和独立状态目录，详见第 5 节。
 
-Windows 附带脚本 `bps.ps1` 的默认代理为 `http://127.0.0.1:12450`。如果代理实际监听 `7890`，应这样启动：
+在 Windows 上，用 `-Proxy` 覆盖 `bps.ps1` 的默认代理。
 
 ```powershell
-.\bps.ps1 -Proxy http://127.0.0.1:7890
+.\bps.ps1 -Proxy http://127.0.0.1:10808
 .\bps.ps1 -Status
 ```
 
-需要自定义 OAuth 文件时，可直接调用 `.\bps.exe --auth ... --proxy ...`。`bps-codex.ps1` 是配套的本地客户端启动脚本，需要另外安装客户端并先启动桥接器，其参数可直接查看脚本。
+需要自定义 OAuth 文件时，可直接调用 `.\bps.exe --auth "$HOME\.bps\account-2.json" --proxy http://127.0.0.1:10808`。`bps-codex.ps1` 是配套的本地客户端启动脚本，需要另外安装客户端并先启动桥接器，其参数可直接查看脚本。
 
 ## 4. 请求与会话
 
@@ -196,7 +196,7 @@ curl -N http://127.0.0.1:8790/v1/responses \
 例如，允许最多 8 个活动请求，同时将拨号与生成启动各自限制为每秒 2 次：
 
 ```bash
-./bps --proxy http://127.0.0.1:7890 \
+./bps --proxy http://127.0.0.1:10808 \
   --max-concurrent 8 --max-pending 64 --queue-timeout 30s \
   --upstream-rps 2 --rate-wait-timeout 30s --rate-max-pending 64
 ```

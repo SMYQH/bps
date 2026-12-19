@@ -1,6 +1,7 @@
 # bps launcher for PowerShell.
 #
 #   .\bps.ps1            start the bridge (Ctrl+C to stop)
+#   .\bps.ps1 -Proxy http://127.0.0.1:10808    start with a local proxy
 #   .\bps.ps1 -Check     verify credentials without starting
 #   .\bps.ps1 -Status    show whether the bridge is running
 #

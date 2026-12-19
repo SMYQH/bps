@@ -16,10 +16,10 @@ Responses 客户端 → http://127.0.0.1:8790/v1/responses → BPS WebSocket
 go build -o bps ./cmd/bps
 ```
 
-以下示例使用本机 `7890` 代理端口，请替换成自己的代理地址。先完成独立 BPS 授权，默认使用设备码登录：
+以下示例使用本机 `10808` 代理端口，请替换成自己的代理地址。先完成独立 BPS 授权，默认使用设备码登录：
 
 ```bash
-./bps --login --proxy http://127.0.0.1:7890
+./bps --login --proxy http://127.0.0.1:10808
 ```
 
 终端显示设备码并打开授权页面，由你完成登录与确认。默认保存到 `~/.bps/oauth.json`；若文件已存在，程序拒绝覆盖，可用 `--auth` 指定另一个文件。程序不会自动读取或修改 Codex 的授权文件。
@@ -29,7 +29,7 @@ go build -o bps ./cmd/bps
 ```bash
 ./bps --login --login-method browser \
   --auth "$HOME/.bps/browser-oauth.json" \
-  --proxy http://127.0.0.1:7890
+  --proxy http://127.0.0.1:10808
 ```
 
 程序打开独立的临时浏览器窗口，由你完成登录、验证码和授权；成功后自动保存凭据。它不读取已有 Chrome、Excel 或 Codex 的登录信息，结束时关闭本次窗口并清理临时 profile。无法自动找到浏览器时，用 `--browser-path` 指定其可执行文件路径。浏览器模式仅支持无用户名密码的代理；带认证的上游代理需先通过本地转发使用。
@@ -39,7 +39,7 @@ go build -o bps ./cmd/bps
 启动桥接器，保持该终端运行：
 
 ```bash
-./bps --proxy http://127.0.0.1:7890
+./bps --proxy http://127.0.0.1:10808
 ```
 
 若登录时指定了另一个 OAuth 文件，启动时也需指定同一个 `--auth` 路径。
@@ -80,11 +80,11 @@ curl -N http://127.0.0.1:8790/v1/responses \
 - 不执行 Excel 工作簿操作，不提供上游托管的搜索、文件搜索或图像生成工具。
 - OAuth 文件可保存 Access Token、Refresh Token 和有效期等元数据，但 **CLI 不自动使用 Refresh Token 刷新授权**。登录完成和 `--check` 均不验证真实生成权限。
 
-Windows 构建使用 `go build -o bps.exe ./cmd/bps`。附带的启动脚本默认代理是 `12450`，使用 `7890` 时请显式覆盖：
+Windows 构建使用 `go build -o bps.exe ./cmd/bps`。登录和启动时都显式指定本地代理。
 
 ```powershell
-.\bps.exe --login --proxy http://127.0.0.1:7890
-.\bps.ps1 -Proxy http://127.0.0.1:7890
+.\bps.exe --login --proxy http://127.0.0.1:10808
+.\bps.ps1 -Proxy http://127.0.0.1:10808
 ```
 
 完整参数、上下文示例及故障排查见 [使用说明](docs/USAGE.md)。上游只支持 `ws`；`--upstream-transport sse` 会被拒绝，本地 Responses 接口仍返回 SSE。
@@ -98,7 +98,7 @@ Windows 构建使用 `go build -o bps.exe ./cmd/bps`。附带的启动脚本默�
 例如，在默认并发下启用每秒两次的启动限制：
 
 ```bash
-./bps --proxy http://127.0.0.1:7890 --upstream-rps 2
+./bps --proxy http://127.0.0.1:10808 --upstream-rps 2
 ```
 
 `scripts/package.sh` 仅构建 `./cmd/bps`。发布包附带使用文档和占位凭据示例，Windows 版另附启动脚本。

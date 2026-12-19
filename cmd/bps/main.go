@@ -39,7 +39,7 @@ func main() {
 		addr          = flag.String("addr", "127.0.0.1:8790", "loopback address to listen on")
 		authPath      = flag.String("auth", "", "BPS OAuth file (default: $BPS_AUTH_FILE or ~/.bps/oauth.json)")
 		showAuthPath  = flag.Bool("auth-path", false, "print selected OAuth file path without reading credentials")
-		proxyURL      = flag.String("proxy", os.Getenv("BPS_PROXY"), "outbound proxy URL, e.g. http://127.0.0.1:7890")
+		proxyURL      = flag.String("proxy", os.Getenv("BPS_PROXY"), "outbound proxy URL, e.g. http://127.0.0.1:10808")
 		transport     = flag.String("upstream-transport", "ws", "official BPS upstream transport: ws only (local API stays HTTP/SSE)")
 		wsIdle        = flag.Duration("ws-idle-timeout", 2*time.Minute, "maximum wait for the next upstream WebSocket event")
 		maxConcurrent = flag.Int("max-concurrent", gateway.DefaultLimits().PerAccount, "maximum active requests and fixed task slots per account (1-10000)")

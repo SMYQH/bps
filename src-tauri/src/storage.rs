@@ -104,10 +104,20 @@ pub fn read_json(path: &Path) -> Result<Value> {
     }
     serde_json::from_slice(&fs::read(path).map_err(|_| IO)?).map_err(|_| "invalid_json")
 }
-#[derive(Default, Deserialize, Serialize, Clone)]
+pub const DEFAULT_PROXY: &str = "http://127.0.0.1:10808";
+
+#[derive(Deserialize, Serialize, Clone)]
 pub struct Secrets {
     pub key: String,
     pub proxy: String,
+}
+impl Default for Secrets {
+    fn default() -> Self {
+        Self {
+            key: String::new(),
+            proxy: DEFAULT_PROXY.into(),
+        }
+    }
 }
 #[derive(Serialize, Clone)]
 pub struct Account {

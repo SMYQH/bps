@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { Button } from "../components/ui/button";
 import {
   available,
@@ -143,29 +143,21 @@ function AccountRow({ a, s, run, t }: PageProps & { a: Account }) {
     </section>
   );
 }
+type LoginPrompt = { url: string; code: string | null };
+
 export function Accounts(props: PageProps) {
   const { s, t, error, run, notify } = props;
   const [pending, setPending] = useState(""),
-    [link, setLink] = useState(""),
-    [submitting, setSubmitting] = useState(false),
-    [code, setCode] = useState("");
-  useEffect(() => {
-    const off = listen<string>("device-code", (e) => setCode(e.payload));
-    return () => {
-      void off.then((f) => f());
-    };
-  }, []);
+    [prompt, setPrompt] = useState<LoginPrompt>(),
+    [submitting, setSubmitting] = useState(false);
   async function login(method: string) {
     setPending(method);
-    setCode("");
-    let unlisten: (() => void) | undefined;
+    const channel = new Channel<LoginPrompt>(setPrompt);
     try {
-      if (method === "default" || method === "link") {
-        unlisten = await listen<string>("login-link", (e) =>
-          setLink(e.payload),
-        );
-      }
-      const duplicate = await invoke<string | null>("login", { method });
+      const duplicate = await invoke<string | null>("login", {
+        method,
+        prompt: channel,
+      });
       if (duplicate) {
         const name = s.accounts.find((a) => a.id === duplicate)?.label;
         const replace = confirm(
@@ -185,11 +177,18 @@ export function Accounts(props: PageProps) {
     } catch (e) {
       error(e);
     } finally {
-      unlisten?.();
-      setLink("");
+      channel.onmessage = () => {};
+      setPrompt(undefined);
       setSubmitting(false);
       setPending("");
-      setCode("");
+    }
+  }
+  async function copyLink(url: string) {
+    try {
+      await navigator.clipboard.writeText(url);
+      notify(t("Sign-in link copied", "已复制登录链接"));
+    } catch {
+      error("copy_link_failed");
     }
   }
   async function submitLink(form: HTMLFormElement) {
@@ -244,99 +243,108 @@ export function Accounts(props: PageProps) {
             {t("Import OAuth JSON", "导入 OAuth JSON")}
           </Button>
         </div>
-        {link ? (
+        {prompt ? (
           <div className="notice">
-            <h3>{t("Browser sign-in", "浏览器授权")}</h3>
-            <p>
-              {t(
-                "This link expires in 15 minutes. Keep the link and redirect URL private.",
-                "登录链接 15 分钟内有效。请勿分享登录链接或回调地址。",
-              )}
-            </p>
+            {prompt.code ? (
+              <h3>
+                {t(
+                  "Enter this code on the sign-in page",
+                  "请在授权页面输入设备码",
+                )}{" "}
+                · <code>{prompt.code}</code>
+              </h3>
+            ) : (
+              <>
+                <h3>{t("Browser sign-in", "浏览器授权")}</h3>
+                <p>
+                  {t(
+                    "This link expires in 15 minutes. Keep the link and redirect URL private.",
+                    "登录链接 15 分钟内有效。请勿分享登录链接或回调地址。",
+                  )}
+                </p>
+              </>
+            )}
             {!submitting && (
               <>
                 <div className="line wrap">
                   <input
                     className="flex-1 min-w-40"
                     readOnly
-                    value={link}
+                    value={prompt.url}
                     aria-label={t("Sign-in link", "登录链接")}
                     onFocus={(e) => e.target.select()}
                   />
-                  <Button
-                    onClick={() =>
-                      navigator.clipboard
-                        .writeText(link)
-                        .then(() =>
-                          notify(t("Sign-in link copied", "已复制登录链接")),
-                        )
-                        .catch(() => error("copy_link_failed"))
-                    }
-                  >
+                  <Button onClick={() => copyLink(prompt.url)}>
                     <Copy />
                     {t("Copy link", "复制链接")}
                   </Button>
-                  <Button onClick={() => run("open_login_link")}>
-                    <ExternalLink />
-                    {t("Open default browser", "打开默认浏览器")}
-                  </Button>
-                </div>
-                <p>
-                  {t(
-                    "After approval, paste the full bps.openai.com redirect URL from the browser address bar. If the address disappears, cancel and use device code login.",
-                    "授权后，粘贴浏览器地址栏中完整的 bps.openai.com 回调地址。若地址已消失，请取消并使用设备码登录。",
+                  {prompt.code ? (
+                    <Button
+                      onClick={() => run("integration", { action: "device" })}
+                    >
+                      <ExternalLink />
+                      {t("Open sign-in page", "打开登录页面")}
+                    </Button>
+                  ) : (
+                    <Button onClick={() => run("open_login_link")}>
+                      <ExternalLink />
+                      {t("Open default browser", "打开默认浏览器")}
+                    </Button>
                   )}
-                </p>
+                </div>
+                {!prompt.code && (
+                  <p>
+                    {t(
+                      "After approval, paste the full bps.openai.com redirect URL from the browser address bar. If the address disappears, cancel and use device code login.",
+                      "授权后，粘贴浏览器地址栏中完整的 bps.openai.com 回调地址。若地址已消失，请取消并使用设备码登录。",
+                    )}
+                  </p>
+                )}
               </>
             )}
-            <form
-              className="line wrap"
-              autoComplete="off"
-              onSubmit={(e) => {
-                e.preventDefault();
-                void submitLink(e.currentTarget);
-              }}
-            >
-              {submitting ? (
-                <span>{t("Completing sign-in…", "正在完成登录…")}</span>
-              ) : (
-                <>
-                  <input
-                    className="flex-1 min-w-40"
-                    type="password"
-                    name="callback"
-                    autoComplete="off"
-                    spellCheck={false}
-                    required
-                    maxLength={16384}
-                    placeholder={t("Paste redirect URL", "粘贴完整回调地址")}
-                    aria-label={t("Redirect URL", "回调地址")}
-                  />
-                  <Button type="submit" variant="default">
-                    {t("Finish sign-in", "完成登录")}
-                  </Button>
-                </>
-              )}
-              <Button type="button" onClick={() => run("cancel_login")}>
+            {prompt.code ? (
+              <Button onClick={() => run("cancel_login")}>
                 {t("Cancel", "取消")}
               </Button>
-            </form>
+            ) : (
+              <form
+                className="line wrap"
+                autoComplete="off"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void submitLink(e.currentTarget);
+                }}
+              >
+                {submitting ? (
+                  <span>{t("Completing sign-in…", "正在完成登录…")}</span>
+                ) : (
+                  <>
+                    <input
+                      className="flex-1 min-w-40"
+                      type="password"
+                      name="callback"
+                      autoComplete="off"
+                      spellCheck={false}
+                      required
+                      maxLength={16384}
+                      placeholder={t("Paste redirect URL", "粘贴完整回调地址")}
+                      aria-label={t("Redirect URL", "回调地址")}
+                    />
+                    <Button type="submit" variant="default">
+                      {t("Finish sign-in", "完成登录")}
+                    </Button>
+                  </>
+                )}
+                <Button type="button" onClick={() => run("cancel_login")}>
+                  {t("Cancel", "取消")}
+                </Button>
+              </form>
+            )}
           </div>
         ) : (
           pending && (
             <div className="notice line">
-              {code ? (
-                <>
-                  <code>{code}</code>
-                  <Button
-                    onClick={() => run("integration", { action: "device" })}
-                  >
-                    {t("Open sign-in page", "打开登录页面")}
-                  </Button>
-                </>
-              ) : (
-                t("Waiting for authorization…", "等待授权…")
-              )}
+              {t("Waiting for authorization…", "等待授权…")}
               {pending !== "import" && (
                 <Button onClick={() => run("cancel_login")}>
                   {t("Cancel", "取消")}
@@ -606,6 +614,7 @@ export function Settings({ s, t, run }: PageProps) {
     field: string | null,
     change: (v: string | null) => void,
     placeholder: string,
+    saved = t("Saved · leave unchanged", "已保存 · 保持不变"),
   ) => (
     <div className="line end wrap">
       <label>
@@ -613,11 +622,7 @@ export function Settings({ s, t, run }: PageProps) {
         <input
           type="password"
           autoComplete="off"
-          placeholder={
-            exists && field === null
-              ? t("Saved · leave unchanged", "已保存 · 保持不变")
-              : placeholder
-          }
+          placeholder={exists && field === null ? saved : placeholder}
           value={field ?? ""}
           onChange={(e) => change(e.target.value || null)}
         />
@@ -692,13 +697,14 @@ export function Settings({ s, t, run }: PageProps) {
             s.proxy,
             proxy,
             setProxy,
-            "http://127.0.0.1:10808",
+            t("Direct connection", "直连"),
+            s.defaultProxy ? "http://127.0.0.1:10808" : undefined,
           )}
         </div>
         <p>
           {t(
-            "Blank fields keep saved values. Use Remove to clear them.",
-            "留空保留已保存值。选择移除以清空。",
+            "Blank fields keep saved values. To connect directly, remove the upstream proxy and save.",
+            "留空保留已保存值。如需直连，请移除上游代理并保存。",
           )}
         </p>
       </section>

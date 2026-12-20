@@ -20,6 +20,14 @@ export const errors: Record<string, [string, string]> = {
     "密钥应使用不含空格的可打印 ASCII 字符。",
   ],
   oauth_timeout: ["Login timed out.", "登录超时。"],
+  device_code_rejected: [
+    "The service rejected the device code request. Check the upstream proxy URL in Settings.",
+    "设备码申请被拒绝。请检查“设置”中的上游代理地址。",
+  ],
+  prompt_failed: [
+    "Could not display the sign-in link. Start sign-in again.",
+    "无法显示登录链接，请重新发起登录。",
+  ],
   invalid_callback: [
     "Paste the full redirect URL for this login. The link is still active.",
     "请粘贴本次登录的完整回调地址。当前登录链接仍然有效。",

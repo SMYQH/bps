@@ -121,6 +121,43 @@ test("active requests require deliberate abort", async ({ page }) => {
   await expect(button(page, "Start proxy")).toBeVisible();
   expect(await calls(page, "stop_bridge")).toEqual([{ force: true }]);
 });
+for (const method of ["Device code", "Generate link"]) {
+  test(
+    method + " displays and copies the authorization URL without global events",
+    async ({ page }) => {
+      await page.setViewportSize({ width: 840, height: 580 });
+      await desktop(page);
+      await page.evaluate(() => {
+        Object.defineProperty(navigator, "clipboard", {
+          value: {
+            writeText: async (text: string) => ((window as any).copied = text),
+          },
+        });
+      });
+      await openPage(page, "Accounts");
+      await button(page, method).click();
+      const device = method === "Device code";
+      const url = device
+        ? "https://example.invalid/device?client_id=test"
+        : "https://example.invalid/authorize";
+      const link = page.getByLabel("Sign-in link", { exact: true });
+      await expect(link).toHaveValue(url);
+      if (device) {
+        await expect(page.getByText("CODE-123")).toBeVisible();
+        await expect(page.getByLabel("Redirect URL")).toHaveCount(0);
+        await button(page, "Open sign-in page").click();
+        expect(await calls(page, "integration")).toContainEqual({
+          action: "device",
+        });
+      }
+      await button(page, "Copy link").click();
+      expect(await page.evaluate(() => (window as any).copied)).toBe(url);
+      await button(page, "Cancel").click();
+      await expect(link).toHaveCount(0);
+      await expect(page.getByText("CODE-123")).toHaveCount(0);
+    },
+  );
+}
 for (const method of ["Generate link", "Default browser"]) {
   test(
     method + " accepts a corrected redirect after navigation",
@@ -144,7 +181,9 @@ for (const method of ["Generate link", "Default browser"]) {
       await expect(page.getByRole("status")).toContainText("Account added");
       expect(await calls(page, "open_login_link")).toHaveLength(1);
       expect(await calls(page, "login")).toEqual([
-        { method: method === "Generate link" ? "link" : "default" },
+        expect.objectContaining({
+          method: method === "Generate link" ? "link" : "default",
+        }),
       ]);
     },
   );
@@ -301,6 +340,18 @@ test("reject duplicate model IDs before saving", async ({ page }) => {
   await expect(button(page, "Save models")).toBeDisabled();
   await expect(page.getByText("Model IDs must be unique.")).toBeVisible();
 });
+test("the default upstream proxy can be removed for direct access", async ({
+  page,
+}) => {
+  await desktop(page);
+  await openPage(page, "Settings");
+  const proxy = page.getByLabel("Upstream proxy URL");
+  await expect(proxy).toHaveAttribute("placeholder", "http://127.0.0.1:10808");
+  await button(page, "Remove").click();
+  await button(page, "Save settings").click();
+  await expect(proxy).toHaveAttribute("placeholder", "Direct connection");
+  expect((await calls(page, "save"))[0].proxy).toBe("");
+});
 test("settings enforce port bounds and persist language", async ({ page }) => {
   await desktop(page);
   await openPage(page, "Settings");
@@ -441,7 +492,9 @@ test("import starts only from the OAuth JSON button", async ({ page }) => {
   await openPage(page, "Accounts");
   await button(page, "Import OAuth JSON").click();
   await expect(page.getByRole("status")).toContainText("Account added");
-  expect(await calls(page, "login")).toEqual([{ method: "import" }]);
+  expect(await calls(page, "login")).toEqual([
+    expect.objectContaining({ method: "import" }),
+  ]);
 });
 test("model order and account restrictions survive save", async ({ page }) => {
   await desktop(page);
@@ -471,11 +524,12 @@ test("undoing key removal keeps the secret out of the save payload", async ({
 }) => {
   await desktop(page, { key: true });
   await openPage(page, "Settings");
-  await button(page, "Remove").click();
+  await button(page, "Remove").first().click();
   await button(page, "Undo removal").click();
   await button(page, "Save settings").click();
   await expect(page.getByRole("status")).toContainText("Settings saved");
   expect((await calls(page, "save"))[0].key).toBeNull();
+  expect((await calls(page, "save"))[0].proxy).toBeNull();
 });
 test("dashboard coalesces completions into a single metrics refresh", async ({
   page,

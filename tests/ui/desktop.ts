@@ -52,13 +52,14 @@ export async function desktop(page: Page, options: Scenario = {}) {
       active: 0,
       running: false,
       key: false,
-      proxy: false,
+      proxy: true,
+      defaultProxy: true,
       cc: true,
       mode: "direct",
       sent: null,
       backup: true,
       portable: true,
-      version: "0.1.0",
+      version: "0.1.1",
       dir: "C:/Users/Developer/Documents/Smarter GPT/data",
       autostart: false,
       status: { abc123: [0, 0, false] },
@@ -202,9 +203,16 @@ export async function desktop(page: Page, options: Scenario = {}) {
               return;
             case "login":
               if (args.method === "import") return null;
-              if (args.method === "device") emit("device-code", "CODE-123");
+              if (args.method === "device")
+                args.prompt?.onmessage({
+                  url: "https://example.invalid/device?client_id=test",
+                  code: "CODE-123",
+                });
               if (["default", "link"].includes(args.method))
-                emit("login-link", "https://example.invalid/authorize");
+                args.prompt?.onmessage({
+                  url: "https://example.invalid/authorize",
+                  code: null,
+                });
               return new Promise<null>((resolve) => {
                 finishLogin = resolve;
               });
@@ -228,6 +236,10 @@ export async function desktop(page: Page, options: Scenario = {}) {
               s.config = args.config;
               s.autostart = args.autostart;
               if (args.key != null) s.key = !!args.key;
+              if (args.proxy != null) {
+                s.proxy = !!args.proxy;
+                s.defaultProxy = args.proxy === "http://127.0.0.1:10808";
+              }
               return;
             case "playground":
               emit("delta", "Hello ");

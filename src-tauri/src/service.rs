@@ -266,7 +266,7 @@ pub async fn get_status(app: tauri::AppHandle, d: State<'_, Desktop>) -> Result<
     let store = d.store.lock().unwrap();
     let secrets = store.secrets()?;
     Ok(
-        json!({"running":running,"active":d.pool.active(),"status":d.pool.status(),"config":store.config()?,"accounts":store.accounts()?,"portable":d.portable,"key":!secrets.key.is_empty(),"proxy":!secrets.proxy.is_empty(),"autostart":app.autolaunch().is_enabled().unwrap_or(false),"cc":integrations::detected(),"mode":store.get("mode")?.unwrap_or_else(||"direct".into()),"sent":store.get("sent")?,"backup":integrations::has_backup(&store)?,"version":app.package_info().version.to_string(),"dir":store.dir}),
+        json!({"running":running,"active":d.pool.active(),"status":d.pool.status(),"config":store.config()?,"accounts":store.accounts()?,"portable":d.portable,"key":!secrets.key.is_empty(),"proxy":!secrets.proxy.is_empty(),"defaultProxy":secrets.proxy==storage::DEFAULT_PROXY,"autostart":app.autolaunch().is_enabled().unwrap_or(false),"cc":integrations::detected(),"mode":store.get("mode")?.unwrap_or_else(||"direct".into()),"sent":store.get("sent")?,"backup":integrations::has_backup(&store)?,"version":app.package_info().version.to_string(),"dir":store.dir}),
     )
 }
 #[tauri::command]

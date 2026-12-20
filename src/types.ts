@@ -23,6 +23,7 @@ export type Status = {
   portable: boolean;
   key: boolean;
   proxy: boolean;
+  defaultProxy: boolean;
   cc: boolean;
   sent: string | null;
   mode: string;

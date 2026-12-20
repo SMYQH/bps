@@ -16,6 +16,10 @@ The proxy starts manually and reloads account files on each start. Closing the w
 
 ## Browser sign-in
 
+**Device code** displays the authorization URL and code together. Open or copy the link, then enter the code on the authorization page. If the service rejects the request before a code appears, check the upstream proxy in **Settings**.
+
+The app defaults to `http://127.0.0.1:10808` for upstream requests when no settings file exists. Existing proxy and direct connection settings are preserved. To connect directly, select **Remove** beside **Upstream proxy URL** and save. The local Responses service still listens on port `8790` by default.
+
 Select **Default browser** to generate a link and open it immediately, or **Generate link** to copy it or open it later. Complete authorization within 15 minutes. BPS redirects to its own HTTPS callback. Copy the entire redirect URL from the browser address bar, paste it into the masked field in Smarter GPT and select **Finish sign-in**. Keep both URLs private. If the redirect URL disappears, cancel and use **Device code** or **Isolated browser**.
 
 The default browser uses its own network settings. Smarter GPT uses the configured proxy for token exchange. The PKCE verifier stays in Rust memory. Cancellation, timeout and successful submission invalidate the pending link in the app.

@@ -141,6 +141,7 @@ pub async fn login(
     app: tauri::AppHandle,
     d: State<'_, Desktop>,
     method: String,
+    prompt: tauri::ipc::Channel<Value>,
 ) -> Result<Option<String>> {
     let (active, link) = if matches!(method.as_str(), "default" | "link") {
         let (active, rx) = Login::with_link();
@@ -173,24 +174,24 @@ pub async fn login(
             }
             return storage::read_json(path);
         }
-        let proxy = d.store.lock().unwrap().secrets()?.proxy;
-        let client = bridge::client(&proxy)?;
+        let show = |url: &str, code: Option<&str>| {
+            prompt
+                .send(json!({ "url": url, "code": code }))
+                .map_err(|_| "prompt_failed")
+        };
         if let Some((url, rx)) = link {
-            app.emit_to("main", "login-link", &url)
-                .map_err(|_| "link_expired")?;
+            show(&url, None)?;
             if method == "default" && integrations::open_url(&url).is_err() {
                 let _ = app.emit_to("main", "notice", "open_browser_failed");
             }
             let (flow, callback) = rx.await.map_err(|_| "cancelled")?;
+            let client = bridge::client(&d.store.lock().unwrap().secrets()?.proxy)?;
             return flow.finish(&client, &callback).await;
         }
+        let proxy = d.store.lock().unwrap().secrets()?.proxy;
+        let client = bridge::client(&proxy)?;
         match method.as_str() {
-            "device" => {
-                auth::device(&client, |code| {
-                    let _ = app.emit_to("main", "device-code", code);
-                })
-                .await
-            }
+            "device" => auth::device(&client, |url, code| show(url, Some(code))).await,
             "browser" => browser(&app, &proxy, &client).await,
             _ => Err("invalid_oauth"),
         }

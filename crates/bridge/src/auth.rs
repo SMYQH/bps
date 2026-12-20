@@ -176,15 +176,19 @@ impl Browser {
         exchange(c, &self.code(callback)?, &self.verifier, REDIRECT).await
     }
 }
-async fn read(r: reqwest::Response) -> Result<Value> {
+async fn read(r: reqwest::Response, rejected: &'static str) -> Result<Value> {
     if !r.status().is_success() {
-        return Err("oauth_rejected");
+        return Err(rejected);
     }
     r.json().await.map_err(|_| INVALID)
 }
+fn oauth_post(c: &Client, url: &str) -> reqwest::RequestBuilder {
+    c.post(url)
+        .header("Accept", "application/json")
+        .timeout(std::time::Duration::from_secs(30))
+}
 async fn exchange(c: &Client, code: &str, verifier: &str, redirect: &str) -> Result<Value> {
-    let r = c
-        .post(TOKEN)
+    let r = oauth_post(c, TOKEN)
         .form(&[
             ("grant_type", "authorization_code"),
             ("code", code),
@@ -195,7 +199,7 @@ async fn exchange(c: &Client, code: &str, verifier: &str, redirect: &str) -> Res
         .send()
         .await
         .map_err(|_| "oauth_network")?;
-    let mut v = read(r).await?;
+    let mut v = read(r, "oauth_rejected").await?;
     if !v.is_object() || v.get("expires_in").is_none() {
         return Err(INVALID);
     }
@@ -231,7 +235,7 @@ async fn refresh_at_url(c: &Client, grant: &Value, url: &str) -> Result<Value> {
                 "refresh_failed"
             }
         })?;
-    let mut next = read(response).await?;
+    let mut next = read(response, "oauth_rejected").await?;
     if next.get("expires_in").is_none() {
         return Err(INVALID);
     }
@@ -253,13 +257,22 @@ async fn refresh_at_url(c: &Client, grant: &Value, url: &str) -> Result<Value> {
     }
     Ok(next)
 }
-pub async fn device(c: &Client, show: impl FnOnce(&str)) -> Result<Value> {
+pub async fn device(c: &Client, show: impl FnOnce(&str, &str) -> Result<()>) -> Result<Value> {
+    device_at(c, "https://auth.openai.com/api/accounts/deviceauth", show).await
+}
+
+async fn device_at(
+    c: &Client,
+    base: &str,
+    show: impl FnOnce(&str, &str) -> Result<()>,
+) -> Result<Value> {
     let start = read(
-        c.post("https://auth.openai.com/api/accounts/deviceauth/usercode")
+        oauth_post(c, &format!("{base}/usercode"))
             .json(&json!({"client_id":CLIENT}))
             .send()
             .await
             .map_err(|_| "oauth_network")?,
+        "device_code_rejected",
     )
     .await?;
     let id = required(&start, "device_auth_id")?;
@@ -269,11 +282,10 @@ pub async fn device(c: &Client, show: impl FnOnce(&str)) -> Result<Value> {
         .or_else(|| start["interval"].as_str()?.parse().ok())
         .unwrap_or(5)
         .clamp(1, 300);
-    show(code);
+    show(DEVICE_PAGE, code)?;
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
-        let r = c
-            .post("https://auth.openai.com/api/accounts/deviceauth/token")
+        let r = oauth_post(c, &format!("{base}/token"))
             .json(&json!({"client_id":CLIENT,"device_auth_id":id,"user_code":code}))
             .send()
             .await
@@ -297,6 +309,82 @@ pub async fn device(c: &Client, show: impl FnOnce(&str)) -> Result<Value> {
             return Err(INVALID);
         }
         return exchange(c, required(&g, "authorization_code")?, verifier, DEVICE).await;
+    }
+}
+
+#[cfg(test)]
+mod login_tests {
+    use super::*;
+    use axum::{http::HeaderMap, routing::post, Json, Router};
+    use std::collections::HashMap;
+
+    #[test]
+    fn browser_link_matches_bps_and_binds_a_fresh_verifier() {
+        let flow = Browser::new();
+        let other = Browser::new();
+        let params: HashMap<_, _> = flow.url.query_pairs().collect();
+        assert_eq!(
+            flow.url.origin().ascii_serialization(),
+            "https://auth.openai.com"
+        );
+        assert_eq!(flow.url.path(), "/oauth/authorize");
+        assert_eq!(params.len(), 7);
+        assert_eq!(params["client_id"], "app_fnr0pYvVwwFDocDumLG3H2Bp");
+        assert_eq!(params["redirect_uri"], "https://bps.openai.com/basispoints/extension/360590d7-f8f9-4d88-bf75-0edfe0a4b9f3/auth/callback");
+        assert_eq!(params["response_type"], "code");
+        assert_eq!(
+            params["scope"],
+            "openid offline_access email profile organization.read"
+        );
+        assert_eq!(params["code_challenge_method"], "S256");
+        assert_eq!(
+            params["code_challenge"],
+            B64.encode(Sha256::digest(&flow.verifier))
+        );
+        assert_eq!(params["state"], flow.state);
+        assert_ne!(flow.state, other.state);
+        assert_ne!(flow.verifier, other.verifier);
+        assert!(!flow.url.as_str().contains(&flow.verifier));
+    }
+
+    #[tokio::test]
+    async fn rejected_device_request_is_distinct_from_denied_consent() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/usercode",
+            post(|| async { axum::http::StatusCode::FORBIDDEN }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let result = device_at(&crate::client("").unwrap(), &base, |_, _| {
+            panic!("a rejected request has no device prompt")
+        })
+        .await;
+        server.abort();
+        assert_eq!(result, Err("device_code_rejected"));
+    }
+
+    #[tokio::test]
+    async fn device_prompt_failure_stops_before_polling() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/usercode",
+            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                assert_eq!(headers["accept"], "application/json");
+                assert_eq!(body, json!({"client_id": "app_fnr0pYvVwwFDocDumLG3H2Bp"}));
+                Json(json!({"device_auth_id":"private", "user_code":"CODE-123", "interval":"1"}))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = crate::client("").unwrap();
+        let result = device_at(&client, &url, |page, code| {
+            assert_eq!(page, "https://auth.openai.com/api/accounts/deviceauth/authorize?client_id=app_fnr0pYvVwwFDocDumLG3H2Bp");
+            assert_eq!(code, "CODE-123");
+            Err("prompt_failed")
+        }).await;
+        server.abort();
+        assert_eq!(result, Err("prompt_failed"));
     }
 }
 

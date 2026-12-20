@@ -3,6 +3,20 @@ use serde_json::json;
 use tempfile::tempdir;
 
 #[test]
+fn upstream_proxy_defaults_to_10808_and_preserves_saved_choices() {
+    let dir = tempdir().unwrap();
+    let open = || Store::open(dir.path().into()).unwrap();
+    let mut secrets = open().secrets().unwrap();
+    assert_eq!(secrets.proxy, "http://127.0.0.1:10808");
+    assert_eq!(open().config().unwrap().port, 8790);
+    for proxy in ["socks5://127.0.0.1:10809", ""] {
+        secrets.proxy = proxy.into();
+        open().save_secrets(&secrets).unwrap();
+        assert_eq!(open().secrets().unwrap().proxy, proxy);
+    }
+}
+
+#[test]
 fn expired_import_requires_a_refreshable_bps_grant() {
     let dir = tempdir().unwrap();
     let mut store = Store::open(dir.path().into()).unwrap();

@@ -20,7 +20,7 @@ import {
 } from "lucide-react";
 import { Button } from "./components/ui/button";
 import { locale, errors } from "./i18n";
-import type { PageProps, Row, Status, Lang } from "./types";
+import type { PageProps, Status, Lang } from "./types";
 import { Dashboard, History } from "./pages/Telemetry";
 import { Accounts, Models, Settings, Playground } from "./pages/Manage";
 import { Integrations } from "./pages/Integrations";
@@ -30,7 +30,7 @@ import "./theme.css";
 function App() {
   const [page, go] = useState(0),
     [s, status] = useState<Status>(),
-    [rows, history] = useState<Row[]>([]),
+    [revision, invalidate] = useState(0),
     [message, notice] = useState(""),
     [update, setUpdate] = useState<string | null>(null);
   const [pending, ask] = useState(""),
@@ -58,12 +58,17 @@ function App() {
     );
   };
   const refresh = async () => status(await invoke<Status>("get_status"));
-  const load = async () => history(await invoke<Row[]>("metrics"));
+  const modal = useRef<HTMLDialogElement>(null);
   const run: PageProps["run"] = async (name, args = {}, msg) => {
     try {
       await invoke(name, args);
       await refresh();
-      if (name === "clear_logs") await load();
+      if (
+        name === "clear_logs" ||
+        name === "edit_account" ||
+        name === "remove_account"
+      )
+        invalidate((n) => n + 1);
       if (msg) notify(msg);
       return true;
     } catch (e) {
@@ -83,27 +88,36 @@ function App() {
       check(false);
     }
   }
-  const latest = useRef({ error, refresh, load });
-  latest.current = { error, refresh, load };
+  const latest = useRef({ error, refresh });
+  latest.current = { error, refresh };
   useEffect(() => {
     const poll = () => latest.current.refresh().catch(latest.current.error);
-    const log = () => latest.current.load().catch(latest.current.error);
-    void poll();
-    void log();
+    let dirty = false;
+    let minute = Math.floor(Date.now() / 60000);
+    const tick = () => {
+      if (document.hidden) return;
+      void poll();
+      const next = Math.floor(Date.now() / 60000);
+      if (dirty || next !== minute) {
+        invalidate((n) => n + 1);
+        dirty = false;
+        minute = next;
+      }
+    };
+    tick();
     void updates();
-    const clock = setInterval(poll, 2000),
-      cleanup = setInterval(log, 300000);
+    document.addEventListener("visibilitychange", tick);
+    const clock = setInterval(tick, 2000);
     const listeners = [
       listen("request-finished", () => {
-        void log();
-        void poll();
+        dirty = true;
       }),
       listen<string>("notice", (e) => latest.current.error(e.payload)),
       listen<string>("tray", (e) => ask(e.payload)),
     ];
     return () => {
       clearInterval(clock);
-      clearInterval(cleanup);
+      document.removeEventListener("visibilitychange", tick);
       listeners.forEach((l) => void l.then((off) => off()));
     };
   }, []);
@@ -111,6 +125,14 @@ function App() {
     document.documentElement.lang = lang;
     document.querySelector("main")?.scrollTo(0, 0);
   }, [lang, page]);
+  useEffect(() => {
+    const dialog = modal.current;
+    if (!dialog) return;
+    if (pending || working) {
+      if (!dialog.open) dialog.showModal();
+      dialog.querySelector<HTMLButtonElement>("[data-cancel]")?.focus();
+    } else dialog.close();
+  }, [pending, working, !!s]);
   async function action(name: string, force?: boolean) {
     if (!name) return;
     if (
@@ -148,16 +170,16 @@ function App() {
   if (!s)
     return (
       <div className="splash">
-        <img width="56" src={mark} />
+        <img width="56" src={mark} alt="" />
         {message || "Smarter GPT"}
       </div>
     );
-  const props = { s, t, go, rows, run, error, notify };
+  const props = { s, t, go, revision, run, error, notify };
   return (
     <div className="shell">
       <aside>
         <div className="brand">
-          <img src={mark} width={34} />
+          <img src={mark} width={34} alt="" />
           Smarter GPT
         </div>
         <nav>
@@ -203,8 +225,8 @@ function App() {
               )}
               <Button
                 variant={s.running ? "outline" : "default"}
-                disabled={working}
-                onClick={() => action(s.running ? "stop" : "start")}
+                aria-disabled={working}
+                onClick={() => !working && action(s.running ? "stop" : "start")}
               >
                 {s.running ? (
                   <>
@@ -281,74 +303,80 @@ function App() {
       {message && (
         <div role="status" className="toast line">
           {message}
-          <Button variant="ghost" size="icon" onClick={() => notice("")}>
+          <Button
+            aria-label={t("Dismiss", "关闭通知")}
+            variant="ghost"
+            size="icon"
+            onClick={() => notice("")}
+          >
             <X />
           </Button>
         </div>
       )}
-      {(pending || working) && (
-        <div
-          className="shade"
-          onKeyDown={(e) => {
-            if (e.key === "Escape") ask("");
-          }}
-        >
-          <section role="alertdialog" aria-modal="true">
-            <h2>
-              {working
-                ? t("Please wait…", "请稍候…")
-                : pending === "consent"
-                  ? t("Start without an API key?", "免密启动代理？")
-                  : pending === "update"
-                    ? t("Install signed update?", "安装签名更新？")
-                    : pending === "quit"
-                      ? t("Exit Smarter GPT?", "退出 Smarter GPT？")
-                      : t("Stop proxy?", "停止代理？")}
-            </h2>
-            {!working && (
-              <>
-                <p>
-                  {pending === "consent"
+      <dialog
+        ref={modal}
+        role="alertdialog"
+        aria-labelledby="dialog-title"
+        onCancel={(e) => {
+          e.preventDefault();
+          if (!working) ask("");
+        }}
+      >
+        <section>
+          <h2 id="dialog-title">
+            {working
+              ? t("Please wait…", "请稍候…")
+              : pending === "consent"
+                ? t("Start without an API key?", "免密启动代理？")
+                : pending === "update"
+                  ? t("Install signed update?", "安装签名更新？")
+                  : pending === "quit"
+                    ? t("Exit Smarter GPT?", "退出 Smarter GPT？")
+                    : t("Stop proxy?", "停止代理？")}
+          </h2>
+          {!working && (
+            <>
+              <p>
+                {pending === "consent"
+                  ? t(
+                      "Any local process can send requests using your accounts. Set a key in Settings to restrict access.",
+                      "本机其他进程可通过你的账号发起请求。可在设置中启用密钥。",
+                    )
+                  : s.active
                     ? t(
-                        "Any local process can send requests using your accounts. Set a key in Settings to restrict access.",
-                        "本机其他进程可通过你的账号发起请求。可在设置中启用密钥。",
+                        "Requests are in progress. Cancelled requests may still incur usage.",
+                        "请求正在进行。取消后仍可能产生用量。",
                       )
-                    : s.active
-                      ? t(
-                          "Requests are in progress. Cancelled requests may still incur usage.",
-                          "请求正在进行。取消后仍可能产生用量。",
-                        )
-                      : t(
-                          "The proxy will stop before installation.",
-                          "安装前将停止代理。",
-                        )}
-                </p>
-                <div className="line wrap">
+                    : t(
+                        "The proxy will stop before installation.",
+                        "安装前将停止代理。",
+                      )}
+              </p>
+              <div className="line wrap">
+                <Button
+                  variant="default"
+                  onClick={() => action(pending, false)}
+                >
+                  {s.active
+                    ? t("Wait and continue", "等待完成并继续")
+                    : t("Continue", "继续")}
+                </Button>
+                {s.active > 0 && (
                   <Button
-                    variant="default"
-                    onClick={() => action(pending, false)}
+                    variant="destructive"
+                    onClick={() => action(pending, true)}
                   >
-                    {s.active
-                      ? t("Wait and continue", "等待完成并继续")
-                      : t("Continue", "继续")}
+                    {t("Abort requests and continue", "终止请求并继续")}
                   </Button>
-                  {s.active > 0 && (
-                    <Button
-                      variant="destructive"
-                      onClick={() => action(pending, true)}
-                    >
-                      {t("Abort requests and continue", "终止请求并继续")}
-                    </Button>
-                  )}
-                  <Button autoFocus onClick={() => ask("")}>
-                    {t("Cancel", "取消")}
-                  </Button>
-                </div>
-              </>
-            )}
-          </section>
-        </div>
-      )}
+                )}
+                <Button data-cancel="" onClick={() => ask("")}>
+                  {t("Cancel", "取消")}
+                </Button>
+              </div>
+            </>
+          )}
+        </section>
+      </dialog>
     </div>
   );
 }

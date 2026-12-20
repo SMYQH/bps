@@ -11,6 +11,7 @@ pub fn client(proxy: &str) -> Result<reqwest::Client> {
     let mut b = reqwest::Client::builder()
         .no_proxy()
         .http1_only()
+        .retry(reqwest::retry::never())
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(std::time::Duration::from_secs(20));
     if !proxy.is_empty() {

@@ -1,10 +1,10 @@
 use crate::{
     protocol::{prepare, Prepared},
-    scheduler::{Lease, Pool},
+    scheduler::{Lease, Pool, MAX_RETRY_AFTER_SECONDS},
 };
 use axum::{
     body::Body,
-    extract::{DefaultBodyLimit, State},
+    extract::{DefaultBodyLimit, FromRequest, Request, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::post,
@@ -21,7 +21,7 @@ use tokio::{
 use tokio_tungstenite::{
     tungstenite::{
         handshake::{client::generate_key, derive_accept_key},
-        protocol::{Role, WebSocketConfig},
+        protocol::{frame::coding::CloseCode, CloseFrame, Role, WebSocketConfig},
         Message,
     },
     WebSocketStream,
@@ -69,6 +69,8 @@ impl Bridge {
     }
 }
 struct Run {
+    response_id: Option<String>,
+    upstream_terminal: bool,
     lease: Lease,
     started: Instant,
     row: Summary,
@@ -81,7 +83,29 @@ impl Drop for Run {
     }
 }
 type Socket = WebSocketStream<reqwest::Upgraded>;
-async fn open(b: &Bridge, q: &Prepared, lease: &Lease) -> Result<Socket, u16> {
+enum HandshakeError {
+    Rejected,
+    Transport,
+    Http { status: u16, retry: Option<u64> },
+}
+
+fn retry_after(value: &str) -> Option<u64> {
+    let seconds = if value.bytes().all(|b| b.is_ascii_digit()) {
+        value.parse().ok()?
+    } else {
+        let delay = httpdate::parse_http_date(value)
+            .ok()?
+            .duration_since(std::time::SystemTime::now())
+            .ok()?;
+        delay.as_secs() + u64::from(delay.subsec_nanos() != 0)
+    };
+    (seconds > 0).then_some(seconds.min(MAX_RETRY_AFTER_SECONDS))
+}
+
+async fn open(b: &Bridge, q: &Prepared, lease: &Lease) -> Result<Socket, HandshakeError> {
+    if lease.rejected() {
+        return Err(HandshakeError::Rejected);
+    }
     let profile = json!({
  "X-Openai-Internal-Basispoints-Client-Product":"basispoints-excel-plugin",
  "X-Openai-Internal-Basispoints-Client-Platform":"excel",
@@ -118,39 +142,25 @@ async fn open(b: &Bridge, q: &Prepared, lease: &Lease) -> Result<Socket, u16> {
         )
         .send()
         .await
-        .map_err(|_| 502u16)?;
+        .map_err(|_| HandshakeError::Transport)?;
     let status = r.status().as_u16();
     if status != 101 {
-        let retry = r
-            .headers()
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| {
-                s.parse::<u64>().ok().or_else(|| {
-                    Some(
-                        httpdate::parse_http_date(s)
-                            .ok()?
-                            .duration_since(std::time::SystemTime::now())
-                            .ok()?
-                            .as_secs(),
-                    )
-                })
-            });
-        lease.cool(retry.unwrap_or(match status {
-            401 | 403 => 300,
-            429 => 60,
-            _ => 5,
-        }));
-        return Err(if status == 429 { 429 } else { 502 });
+        let retry = header(r.headers(), "retry-after").and_then(retry_after);
+        let status = if (400..=599).contains(&status) {
+            status
+        } else {
+            502
+        };
+        return Err(HandshakeError::Http { status, retry });
     }
     if r.headers()
         .get("sec-websocket-accept")
         .and_then(|h| h.to_str().ok())
         != Some(&derive_accept_key(key.as_bytes()))
     {
-        return Err(502);
+        return Err(HandshakeError::Transport);
     }
-    let stream = r.upgrade().await.map_err(|_| 502u16)?;
+    let stream = r.upgrade().await.map_err(|_| HandshakeError::Transport)?;
     Ok(WebSocketStream::from_raw_socket(
         stream,
         Role::Client,
@@ -168,7 +178,7 @@ fn error(status: u16, message: &str) -> Response {
 fn header<'a>(h: &'a HeaderMap, key: &str) -> Option<&'a str> {
     h.get(key)?.to_str().ok()
 }
-async fn respond(State(b): State<Bridge>, h: HeaderMap, Json(src): Json<V>) -> Response {
+async fn respond(State(b): State<Bridge>, h: HeaderMap, request: Request) -> Response {
     let host = header(&h, "host")
         .unwrap_or_default()
         .split(':')
@@ -183,6 +193,14 @@ async fn respond(State(b): State<Bridge>, h: HeaderMap, Json(src): Json<V>) -> R
     if !b.key.is_empty() && header(&h, "authorization") != Some(&format!("Bearer {}", b.key)) {
         return error(401, "invalid_key");
     }
+    let src = tokio::select! {
+        _ = b.cancel.cancelled() => return error(503, "stopped"),
+        body = timeout(Duration::from_secs(30), Json::<V>::from_request(request, &b)) => match body {
+            Ok(Ok(Json(src))) => src,
+            Ok(Err(e)) => return e.into_response(),
+            Err(_) => return error(408, "request_timeout"),
+        }
+    };
     let Some(model) = b
         .models
         .iter()
@@ -209,51 +227,109 @@ async fn respond(State(b): State<Bridge>, h: HeaderMap, Json(src): Json<V>) -> R
     if b.cancel.is_cancelled() {
         return error(503, "stopped");
     }
-    let mut tries = 0;
-    let (ws, run) = loop {
-        let lease = match b.pool.reserve(session, &model.accounts, b.limit) {
-            Ok(l) => l,
-            Err(s) => {
-                let reason = if s == 429 { "capacity" } else { "unavailable" };
-                (b.report)(Summary {
-                    outcome: reason.into(),
-                    ..row
-                });
-                return error(s, reason);
-            }
+    let lease = match b.pool.reserve(session, &model.accounts, b.limit) {
+        Ok(l) => l,
+        Err(s) => {
+            let reason = match s {
+                409 => "request_rejected",
+                429 => "capacity",
+                _ => "unavailable",
+            };
+            (b.report)(Summary {
+                outcome: reason.into(),
+                ..row
+            });
+            return error(s, reason);
+        }
+    };
+    let mut run = Run {
+        response_id: None,
+        upstream_terminal: false,
+        row: Summary {
+            account: lease.id.clone(),
+            ..row
+        },
+        started,
+        lease,
+        report: b.report.clone(),
+    };
+    let mut retried = false;
+    let mut ws = loop {
+        let opened = tokio::select! {
+            _=b.cancel.cancelled()=>return error(503,"stopped"),
+            r=timeout(Duration::from_secs(30),open(&b,&q,&run.lease))=>r.unwrap_or(Err(HandshakeError::Transport))
         };
-        let mut run = Run {
-            row: Summary {
-                account: lease.id.clone(),
-                ..row.clone()
-            },
-            started,
-            lease,
-            report: b.report.clone(),
-        };
-        let opened = tokio::select! {_=b.cancel.cancelled()=>return error(503,"stopped"),r=timeout(Duration::from_secs(30),open(&b,&q,&run.lease))=>r.unwrap_or(Err(502))};
         match opened {
-            Ok(socket) => break (socket, run),
-            Err(s) => {
-                run.lease.cool(5);
+            Ok(socket) => break socket,
+            Err(failure) => {
+                let (status, retry) = match failure {
+                    HandshakeError::Rejected => (409, None),
+                    HandshakeError::Transport => (502, None),
+                    HandshakeError::Http { status, retry } => (status, retry),
+                };
+                run.lease.cool(retry.unwrap_or(match status {
+                    401 | 403 => 300,
+                    429 => 60,
+                    _ => 5,
+                }));
                 // Only handshake failures are eligible. A write will never return here.
-                if tries == 0 && b.pool.status().len() > 1 {
-                    tries += 1;
-                    run.report = Arc::new(|_| {});
-                    continue;
+                if !retried {
+                    if let Ok(next) = b.pool.reserve_except(
+                        session,
+                        &model.accounts,
+                        b.limit,
+                        Some(&run.lease.id),
+                    ) {
+                        retried = true;
+                        run.row.account = next.id.clone();
+                        run.lease = next;
+                        continue;
+                    }
                 }
-                run.row.outcome = if s == 429 { "limited" } else { "handshake" }.into();
-                return error(s, "upstream_handshake");
+                if matches!(failure, HandshakeError::Rejected) {
+                    run.row.outcome = "request_rejected".into();
+                    return error(409, "request_rejected");
+                }
+                run.row.outcome = if status == 429 {
+                    "limited"
+                } else {
+                    "handshake"
+                }
+                .into();
+                let mut response = error(status, "upstream_handshake");
+                if let Some(seconds) = retry {
+                    response.headers_mut().insert("retry-after", seconds.into());
+                }
+                return response;
             }
         }
     };
     let (tx, mut rx) = mpsc::channel::<V>(16);
     tokio::spawn(async move {
-        let mut run = run;
-        let result = tokio::select! {_=b.cancel.cancelled()=>return,_=tx.closed()=>return,r=pump(ws,q,&tx,&mut run)=>r};
+        let result = tokio::select! {
+            _ = b.cancel.cancelled() => return,
+            _ = tx.closed() => return,
+            r = pump(&mut ws, q, &tx, &mut run) => r,
+        };
         if let Err(reason) = result {
             run.row.outcome = reason.into();
-            let _=timeout(Duration::from_secs(2),tx.send(json!({"type":"response.failed","response":{"id":run.row.id,"status":"failed","error":{"code":"server_error","message":reason}}}))).await;
+            let code = if reason == "limited" {
+                "rate_limit_exceeded"
+            } else {
+                public_code(reason).unwrap_or("server_error")
+            };
+            let id = run.response_id.as_deref().unwrap_or(&run.row.id);
+            let failed = json!({"type":"response.failed","response":{"id":id,"status":"failed","error":{"code":code,"message":reason}}});
+            let _ = timeout(Duration::from_secs(2), tx.send(failed)).await;
+        }
+        if run.upstream_terminal {
+            // Publish the result and finish the HTTP body before waiting for the peer.
+            drop(run);
+            drop(tx);
+            tokio::select! {
+                _ = b.cancel.cancelled() => (),
+                _ = timeout(Duration::from_secs(1), close_normal(&mut ws)) => (),
+            }
         }
     });
     if src["stream"] == true {
@@ -276,18 +352,111 @@ async fn respond(State(b): State<Bridge>, h: HeaderMap, Json(src): Json<V>) -> R
             .into_response();
     }
     while let Some(mut v) = rx.recv().await {
-        if v["type"] == "response.completed" {
+        if v["type"] == "response.failed" {
+            let code = v["response"]["error"]["code"]
+                .as_str()
+                .and_then(public_code);
+            return error(502, code.unwrap_or("generation_failed"));
+        }
+        if matches!(
+            v["type"].as_str(),
+            Some("response.completed" | "response.incomplete")
+        ) {
             return Json(v["response"].take()).into_response();
         }
     }
     error(502, "generation_failed")
 }
+
+// Never echo arbitrary upstream error text or identifiers to callers or logs.
+fn public_code(code: &str) -> Option<&'static str> {
+    [
+        "request_rejected",
+        "rate_limit_exceeded",
+        "unsupported_model",
+        "model_not_found",
+        "model_not_supported",
+        "permission_denied",
+        "invalid_request_error",
+        "invalid_parameter",
+        "unsupported_parameter",
+        "unsupported_value",
+        "invalid_value",
+        "unsupported_reasoning_effort",
+        "context_length_exceeded",
+    ]
+    .into_iter()
+    .find(|&known| known == code)
+}
+
+async fn close_normal(ws: &mut Socket) {
+    let close = CloseFrame {
+        code: CloseCode::Normal,
+        reason: Default::default(),
+    };
+    if ws.close(Some(close)).await.is_ok() {
+        while let Some(Ok(frame)) = ws.next().await {
+            if frame.is_close() {
+                break;
+            }
+        }
+    }
+}
+
+async fn next_event<E>(
+    ws: &mut (impl futures_util::Stream<Item = Result<Message, E>> + Unpin),
+    idle: Duration,
+) -> crate::Result<V> {
+    timeout(idle, async {
+        loop {
+            match ws
+                .next()
+                .await
+                .ok_or("disconnected")?
+                .map_err(|_| "disconnected")?
+            {
+                Message::Ping(_) | Message::Pong(_) => continue,
+                Message::Text(s) => {
+                    let event = serde_json::from_str(&s).map_err(|_| "protocol")?;
+                    if !Prepared::control(&event) {
+                        return Ok(event);
+                    }
+                }
+                _ => return Err("disconnected"),
+            }
+        }
+    })
+    .await
+    .map_err(|_| "timeout")?
+}
+
+#[tokio::test]
+async fn heartbeat_does_not_extend_idle_timeout() {
+    let mut frames = tokio_stream::wrappers::IntervalStream::new(tokio::time::interval(
+        Duration::from_millis(5),
+    ))
+    .take(20)
+    .map(|_| {
+        Ok::<_, ()>(Message::text(
+            r#"{"type":"basispoints.response.heartbeat"}"#,
+        ))
+    });
+    assert_eq!(
+        next_event(&mut frames, Duration::from_millis(25)).await,
+        Err("timeout")
+    );
+}
+
 async fn pump(
-    mut ws: Socket,
+    ws: &mut Socket,
     mut q: Prepared,
     tx: &mpsc::Sender<V>,
     run: &mut Run,
 ) -> crate::Result<()> {
+    // Another request can be rejected while this connection is upgrading.
+    if run.lease.rejected() {
+        return Err("request_rejected");
+    }
     timeout(
         Duration::from_secs(30),
         ws.send(Message::text(q.body.take().to_string())),
@@ -296,30 +465,52 @@ async fn pump(
     .map_err(|_| "timeout")?
     .map_err(|_| "disconnected")?;
     loop {
-        let msg = timeout(Duration::from_secs(180), ws.next())
-            .await
-            .map_err(|_| "timeout")?
-            .ok_or("disconnected")?
-            .map_err(|_| "disconnected")?;
-        let v: V = match msg {
-            Message::Ping(_) | Message::Pong(_) => continue,
-            Message::Text(s) => serde_json::from_str(&s).map_err(|_| "protocol")?,
-            _ => return Err("disconnected"),
-        };
-        if matches!(
-            v["type"].as_str(),
-            Some("error" | "response.failed" | "response.incomplete")
-        ) {
-            let err = v["response"].get("error").unwrap_or(&v["error"]);
-            if err["code"]
+        let v = next_event(ws, Duration::from_secs(180)).await?;
+        if run.response_id.is_none() {
+            run.response_id = v["response"]["id"]
                 .as_str()
-                .is_some_and(|s| s.contains("rate_limit"))
-                || v["status"] == 429
-            {
-                run.lease.cool(err["retry_after"].as_u64().unwrap_or(60));
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned);
+        }
+        run.upstream_terminal = matches!(
+            v["type"].as_str(),
+            Some("response.completed" | "response.incomplete" | "response.failed" | "error")
+        );
+        if run.upstream_terminal {
+            let usage = &v["response"]["usage"];
+            run.row.input = usage["input_tokens"].as_i64();
+            run.row.output = usage["output_tokens"].as_i64();
+        }
+        let errors = [&v["response"]["error"], &v["error"], &v];
+        let failed = match v["type"].as_str() {
+            Some("error" | "response.failed") => true,
+            Some("response.incomplete") => {
+                !v["response"]["error"].is_null()
+                    || !v["error"].is_null()
+                    || !v["code"].is_null()
+                    || v["status"] == 429
+            }
+            _ => false,
+        };
+        if failed {
+            if errors.iter().any(|err| err["code"] == "request_rejected") {
+                run.lease.reject();
+                return Err("request_rejected");
+            }
+            if errors.iter().any(|err| {
+                err["status"] == 429
+                    || err["code"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("rate_limit"))
+            }) {
+                let retry = errors.iter().find_map(|err| err["retry_after"].as_u64());
+                run.lease.cool(retry.unwrap_or(60));
                 return Err("limited");
             }
-            return Err("upstream_failed");
+            let code = errors
+                .iter()
+                .find_map(|err| public_code(err["code"].as_str()?));
+            return Err(code.unwrap_or("upstream_failed"));
         }
         for event in q.translate(v)? {
             if event["type"]
@@ -329,18 +520,19 @@ async fn pump(
             {
                 run.row.first_ms = Some(run.started.elapsed().as_millis() as i64)
             }
-            let done = event["type"] == "response.completed";
-            if done {
-                let usage = &event["response"]["usage"];
-                run.row.input = usage["input_tokens"].as_i64();
-                run.row.output = usage["output_tokens"].as_i64();
-                run.row.outcome = "ok".into();
+            let outcome = match event["type"].as_str() {
+                Some("response.completed") => Some("ok"),
+                Some("response.incomplete") => Some("incomplete"),
+                _ => None,
+            };
+            if let Some(value) = outcome {
+                run.row.outcome = value.into();
             }
             timeout(Duration::from_secs(30), tx.send(event))
                 .await
                 .map_err(|_| "slow_client")?
                 .map_err(|_| "cancelled")?;
-            if done {
+            if outcome.is_some() {
                 return Ok(());
             }
         }

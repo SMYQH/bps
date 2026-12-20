@@ -8,26 +8,19 @@ import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 TOP_FILES = {
-    ".gitattributes", ".gitignore", "README.md", "go.mod", "go.sum",
-    "bps.ps1", "bps-codex.ps1", "oauth.example.json",
+    ".gitattributes", ".gitignore", "README.md", "oauth.example.json", ".env.example",
     "Cargo.toml", "Cargo.lock", "index.html", "package.json", "tsconfig.json",
     "pnpm-lock.yaml", "pnpm-workspace.yaml", "vite.config.ts", "components.json",
 }
-PACKAGES = {"auth", "basispoints", "gateway", "proxy", "retryafter", "sanitize"}
-DOCS = {"USAGE.md", "BPS-PROTOCOL-DIAGNOSTIC.md"}
-SCRIPTS = {"package.sh", "check-standalone-boundary.py", "package-windows.ps1"}
+SCRIPTS = {"check-standalone-boundary.py", "package-windows.ps1"}
 DESKTOP = {
-    "src-tauri/tauri.conf.json", "src-tauri/build.rs", "src-tauri/Cargo.toml",
+    "src-tauri/tauri.conf.json", "src-tauri/build.rs", "src-tauri/Cargo.toml", "src-tauri/app.manifest",
     "src-tauri/capabilities/main.json", "src-tauri/icons/icon.ico",
     "src-tauri/migrations/001_init.sql", "crates/bridge/Cargo.toml",
     "src/mark.svg", "tests/release.ps1", "tests/codex_probe.py",
     "tests/fixtures/integration-notes.md",
+    "playwright.config.ts", "tests/ui/desktop.ts", "tests/ui/desktop.pw.ts",
 }
-PRIVATE_IMPORTS = (
-    "github.com/router-for-me/CLIProxyAPI",
-    "/cpa-plugin/", "/internal/gatewaywire", "/internal/stateprobe",
-    "/internal/qualityprobe", "/internal/accountusage",
-)
 
 
 def allowed(path):
@@ -42,12 +35,6 @@ def allowed(path):
         return path in TOP_FILES
     if len(parts) == 3 and parts[:2] == (".github", "workflows"):
         return parts[2] == "ci.yml"
-    if len(parts) == 3 and parts[:2] == ("cmd", "bps"):
-        return parts[2].endswith(".go")
-    if len(parts) == 3 and parts[0] == "internal" and parts[1] in PACKAGES:
-        return parts[2].endswith(".go")
-    if len(parts) == 2 and parts[0] == "docs":
-        return parts[1] in DOCS
     if len(parts) == 2 and parts[0] == "scripts":
         return parts[1] in SCRIPTS
     return False
@@ -73,10 +60,6 @@ def main():
             continue
         if not path.exists():  # A staged deletion is absent from the next commit.
             continue
-        if path.suffix == ".go" or path.name == "go.mod":
-            source = path.read_text(encoding="utf-8")
-            if any(marker in source for marker in PRIVATE_IMPORTS):
-                problems.append(f"private module reference: {name}")
     if problems:
         print("\n".join(problems), file=sys.stderr)
         return 1

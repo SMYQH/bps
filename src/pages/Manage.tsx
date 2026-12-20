@@ -30,7 +30,7 @@ import {
 function AccountRow({ a, s, run, t }: PageProps & { a: Account }) {
   const [name, setName] = useState(a.label),
     [weight, setWeight] = useState(a.weight);
-  const [used, cool] = s.status[a.id] ?? [0, 0];
+  const [used, cool, rejected] = s.status[a.id] ?? [0, 0, false];
   const edit = (enabled: boolean) =>
     run(
       "edit_account",
@@ -38,21 +38,25 @@ function AccountRow({ a, s, run, t }: PageProps & { a: Account }) {
       t("Saved", "已保存"),
     );
   return (
-    <section>
+    <section className="account-card">
       <div className="line spread">
         <div className="line">
           <span className={"dot " + (available(s, a) ? "live" : "")} />
-          <h2>{a.label}</h2>
+          <h2 title={a.label}>{a.label}</h2>
           <span className="tag">
             {a.invalid
               ? t("Invalid file", "文件无效")
-              : expired(a)
-                ? t("Expired", "已过期")
-                : !a.enabled
-                  ? t("Disabled", "停用")
-                  : cool
-                    ? cool + " s"
-                    : used + " / " + s.config.limit}
+              : a.duplicate
+                ? t("Duplicate token", "令牌重复")
+                : expired(a)
+                  ? t("Expired", "已过期")
+                  : !a.enabled
+                    ? t("Disabled", "停用")
+                    : rejected
+                      ? t("Request rejected", "请求被拒绝")
+                      : cool
+                        ? cool + " s"
+                        : used + " / " + s.config.limit}
           </span>
         </div>
         <label className="line">
@@ -70,6 +74,24 @@ function AccountRow({ a, s, run, t }: PageProps & { a: Account }) {
           ? new Date(a.expires * 1000).toLocaleString()
           : t("Unknown", "未知")}{" "}
         · {a.id.slice(0, 8)}
+        {a.enabled && !a.invalid && !a.duplicate && (
+          <>
+            {" "}
+            ·{" "}
+            {a.refresh === "failed"
+              ? t("Refresh failed. Sign in again.", "续期失败，请重新登录。")
+              : a.refresh === "conflict"
+                ? t(
+                    "Remove duplicate credentials to resume renewal.",
+                    "请移除重复凭据以恢复续期。",
+                  )
+                : a.refresh === "pending"
+                  ? t("Refreshing…", "正在续期…")
+                  : a.refresh === "auto"
+                    ? t("Auto-renewal", "自动续期")
+                    : t("Manual renewal", "手动续期")}
+          </>
+        )}
       </p>
       <div className="line wrap end">
         <label>
@@ -90,7 +112,15 @@ function AccountRow({ a, s, run, t }: PageProps & { a: Account }) {
             onChange={(e) => setWeight(+e.target.value)}
           />
         </label>
-        <Button onClick={() => edit(a.enabled)}>
+        <Button
+          disabled={
+            !name.trim() ||
+            !Number.isInteger(weight) ||
+            weight < 1 ||
+            weight > 100
+          }
+          onClick={() => edit(a.enabled)}
+        >
           <Save />
           {t("Save", "保存")}
         </Button>
@@ -173,7 +203,9 @@ export function Accounts(props: PageProps) {
     } catch (e) {
       setSubmitting(false);
       error(e);
-      input.focus();
+      requestAnimationFrame(() =>
+        form.querySelector<HTMLInputElement>("[name=callback]")?.focus(),
+      );
     }
   }
   return (
@@ -182,8 +214,8 @@ export function Accounts(props: PageProps) {
         <h2>{t("Add or reauthorize", "添加或重新授权")}</h2>
         <p>
           {t(
-            "Sign in again to renew an account. Duplicate accounts require confirmation.",
-            "重新登录可更新授权。重复账号需确认后替换。",
+            "The running proxy renews eligible accounts automatically. Confirm replacements for duplicate accounts.",
+            "代理运行时自动续期支持刷新的账号。重复账号需确认后替换。",
           )}
         </p>
         <div className="line wrap">
@@ -320,12 +352,18 @@ export function Accounts(props: PageProps) {
           )}
         </p>
       </section>
-      <p>
-        {t(
-          "New sessions follow weights. Active sessions keep their account until it becomes unavailable.",
-          "新会话按权重分配。原账号不可用时切换，此后沿用新账号。",
-        )}
-      </p>
+      <div className="pool-heading">
+        <h2>
+          {t("Account pool", "账号池")}{" "}
+          <span className="tag">{s.accounts.length}</span>
+        </h2>
+        <p>
+          {t(
+            "New sessions follow weights. Active sessions keep their account until it becomes unavailable.",
+            "新会话按权重分配。原账号不可用时切换，此后沿用新账号。",
+          )}
+        </p>
+      </div>
       {s.accounts.map((a) => (
         <AccountRow key={a.id} a={a} {...props} />
       ))}
@@ -334,6 +372,8 @@ export function Accounts(props: PageProps) {
 }
 export function Models({ s, t, run }: PageProps) {
   const [models, set] = useState(s.config.models);
+  const invalid = models.some((m) => !/^[a-zA-Z0-9._/-]{1,120}$/.test(m.id));
+  const duplicate = new Set(models.map((m) => m.id)).size !== models.length;
   function update(i: number, v: Partial<Model>) {
     set(models.map((m, j) => (j === i ? { ...m, ...v } : m)));
   }
@@ -347,7 +387,7 @@ export function Models({ s, t, run }: PageProps) {
       </p>
       {models.map((m, i) => (
         <section key={i}>
-          <div className="line wrap end">
+          <div className="line wrap end model-fields">
             <label>
               {i === 0
                 ? t("Default model", "默认模型")
@@ -383,7 +423,7 @@ export function Models({ s, t, run }: PageProps) {
               <Trash2 />
             </Button>
           </div>
-          <div className="line wrap mt-3">
+          <div className="line wrap mt-3 account-choices">
             {s.accounts.map((a) => (
               <label key={a.id} className="line">
                 <input
@@ -416,6 +456,16 @@ export function Models({ s, t, run }: PageProps) {
           </div>
         </section>
       ))}
+      {(invalid || duplicate) && (
+        <span className="validation" role="alert">
+          {invalid
+            ? t(
+                "Enter a model ID using letters, digits, dots, underscores, slashes or hyphens (1–120 characters).",
+                "模型 ID 需为 1–120 个字符，可使用英文字母、数字、点、下划线、斜线或连字符。",
+              )
+            : t("Model IDs must be unique.", "模型 ID 不能重复。")}
+        </span>
+      )}
       <div className="line wrap">
         <Button
           onClick={() =>
@@ -427,7 +477,7 @@ export function Models({ s, t, run }: PageProps) {
         </Button>
         <Button
           variant="default"
-          disabled={s.running}
+          disabled={s.running || invalid || duplicate}
           onClick={() =>
             run(
               "save",
@@ -449,8 +499,11 @@ export function Models({ s, t, run }: PageProps) {
 export function Playground({ s, t, run, error }: PageProps) {
   const [prompt, set] = useState(""),
     [output, write] = useState(""),
-    [model, choose] = useState(s.config.models[0].id),
+    [selected, choose] = useState(s.config.models[0].id),
     [busy, pending] = useState(false);
+  const model = s.config.models.some((m) => m.id === selected)
+    ? selected
+    : s.config.models[0].id;
   async function send() {
     if (
       !confirm(
@@ -480,13 +533,18 @@ export function Playground({ s, t, run, error }: PageProps) {
       <section>
         <div className="line spread wrap">
           <code>POST {base(s)}/responses</code>
-          <select value={model} onChange={(e) => choose(e.target.value)}>
+          <select
+            aria-label={t("Test model", "测试模型")}
+            value={model}
+            onChange={(e) => choose(e.target.value)}
+          >
             {s.config.models.map((m) => (
               <option key={m.id}>{m.id}</option>
             ))}
           </select>
         </div>
         <textarea
+          aria-label={t("Prompt", "提示词")}
           rows={6}
           placeholder={t("Enter a prompt", "输入提示词")}
           value={prompt}
@@ -520,7 +578,15 @@ export function Playground({ s, t, run, error }: PageProps) {
       </section>
       <section>
         <h2>{t("Streaming output", "流式输出")}</h2>
-        <pre>{output || (busy ? "…" : "—")}</pre>
+        <pre className="output">
+          {output ||
+            (busy
+              ? "…"
+              : t(
+                  "Send a request to see the response here.",
+                  "发送请求后，响应将显示在这里。",
+                ))}
+        </pre>
       </section>
     </>
   );
@@ -530,6 +596,10 @@ export function Settings({ s, t, run }: PageProps) {
     [auto, toggle] = useState(s.autostart),
     [key, setKey] = useState<string | null>(null),
     [proxy, setProxy] = useState<string | null>(null);
+  const invalidPort =
+    !Number.isInteger(config.port) || config.port < 1 || config.port > 65535;
+  const invalidLimit =
+    !Number.isInteger(config.limit) || config.limit < 1 || config.limit > 128;
   const secret = (
     label: string,
     exists: boolean,
@@ -579,6 +649,7 @@ export function Settings({ s, t, run }: PageProps) {
               type="number"
               min={1}
               max={65535}
+              aria-invalid={invalidPort}
               value={config.port}
               onChange={(e) => set({ ...config, port: +e.target.value })}
             />
@@ -589,11 +660,25 @@ export function Settings({ s, t, run }: PageProps) {
               type="number"
               min={1}
               max={128}
+              aria-invalid={invalidLimit}
               value={config.limit}
               onChange={(e) => set({ ...config, limit: +e.target.value })}
             />
           </label>
         </div>
+        {(invalidPort || invalidLimit) && (
+          <p className="validation" role="alert">
+            {invalidPort
+              ? t(
+                  "Port must be an integer from 1 to 65535.",
+                  "端口必须是 1 到 65535 的整数。",
+                )
+              : t(
+                  "Concurrency must be an integer from 1 to 128.",
+                  "并发上限必须是 1 到 128 的整数。",
+                )}
+          </p>
+        )}
         <div className="fields">
           {secret(
             t("Local API key", "本地 API 密钥"),
@@ -656,7 +741,7 @@ export function Settings({ s, t, run }: PageProps) {
       </section>
       <div className="line">
         <Button
-          disabled={s.running}
+          disabled={s.running || invalidPort || invalidLimit}
           variant="default"
           onClick={async () => {
             if (

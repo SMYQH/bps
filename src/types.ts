@@ -4,6 +4,8 @@ export type Account = {
   enabled: boolean;
   weight: number;
   invalid: boolean;
+  duplicate: boolean;
+  refresh: "auto" | "manual" | "pending" | "failed" | "conflict";
   expires: number | null;
 };
 export type Model = { id: string; effort: string; accounts: string[] };
@@ -28,7 +30,7 @@ export type Status = {
   autostart: boolean;
   backup: boolean;
   dir: string;
-  status: Record<string, [number, number]>;
+  status: Record<string, [number, number, boolean]>;
 };
 export type Row = {
   id: string;
@@ -47,7 +49,7 @@ export type PageProps = {
   s: Status;
   t: Lang;
   go: (i: number) => void;
-  rows: Row[];
+  revision: number;
   run: (
     name: string,
     args?: Record<string, unknown>,
@@ -62,6 +64,8 @@ export const expired = (a: Account) =>
 export const available = (s: Status, a: Account) =>
   a.enabled &&
   !a.invalid &&
+  !a.duplicate &&
   !expired(a) &&
   !s.status[a.id]?.[1] &&
+  !s.status[a.id]?.[2] &&
   (s.status[a.id]?.[0] ?? 0) < s.config.limit;

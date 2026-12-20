@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { Button } from "../components/ui/button";
 import {
   Activity,
@@ -13,7 +14,7 @@ import {
   Waypoints,
 } from "lucide-react";
 import { available, base, type PageProps, type Row } from "../types";
-import { total, buckets } from "../metrics";
+import { total, buckets, type Minute } from "../metrics";
 const fmt = (v: number | null) => (v == null ? "—" : v.toLocaleString());
 const time = (v: number) =>
   new Date(v).toLocaleTimeString([], {
@@ -24,38 +25,89 @@ const time = (v: number) =>
   });
 const pct = (n: number, d: number) =>
   d ? Math.round((n / d) * 100) + "%" : "—";
-const latency = (rows: Row[]) =>
-  rows.length
-    ? fmt(Math.round(rows.reduce((a, r) => a + r.ms, 0) / rows.length)) + " ms"
-    : "—";
+type Group = [string, number, number | null, number | null, number];
+type LogSnapshot = { rowid: number; since: number };
+type Metrics = {
+  rows: Row[];
+  more: boolean;
+  snapshot: number | null;
+  today: [number, number, number];
+  minutes: Minute[];
+  groups: Group[];
+};
+const empty: Metrics = {
+  rows: [],
+  more: false,
+  snapshot: null,
+  today: [0, 0, 0],
+  minutes: [],
+  groups: [],
+};
+
+function useMetrics(
+  { revision, error }: PageProps,
+  view: string,
+  range = "today",
+  search = "",
+  offset = 0,
+  snapshot: LogSnapshot | null = null,
+) {
+  const query = useMemo(
+    () => ({ view, range, search, offset, snapshot }),
+    [view, range, search, offset, snapshot],
+  );
+  const [data, setData] = useState({ ...empty, since: 0, query });
+  const liveRevision = snapshot === null ? revision : 0;
+  const report = useRef(error);
+  report.current = error;
+  useEffect(() => {
+    const { view, range, search, offset, snapshot } = query;
+    let stale = false;
+    const timer = setTimeout(
+      () => {
+        const since =
+          snapshot?.since ??
+          (range === "today"
+            ? new Date().setHours(0, 0, 0, 0)
+            : Date.now() - Number(range) * 86400000);
+        invoke<Metrics>("metrics", {
+          query: {
+            view,
+            since,
+            search,
+            offset,
+            snapshot: snapshot?.rowid ?? null,
+          },
+        })
+          .then((value) => {
+            if (!stale) setData({ ...value, since, query });
+          })
+          .catch((e) => {
+            if (!stale) report.current(e);
+          });
+      },
+      search ? 180 : 0,
+    );
+    return () => {
+      stale = true;
+      clearTimeout(timer);
+    };
+  }, [liveRevision, query]);
+  return { ...data, current: data.query === query };
+}
+
 export function Dashboard(props: PageProps) {
-  const { s, t, rows, go, notify, error } = props;
+  const { s, t, go, notify, error } = props;
+  const {
+    rows,
+    today: [requests, success, ms],
+    minutes,
+  } = useMetrics(props, "dashboard");
   const ready = s.accounts.filter((a) => available(s, a));
-  const today = rows.filter((r) => r.at >= new Date().setHours(0, 0, 0, 0));
   const [range, setRange] = useState(30);
   const [chart, setChart] = useState("requests");
   const now = Date.now();
-  const count = buckets(
-    rows.map((r) => r.at),
-    now,
-    range,
-  );
-  const data =
-    chart === "requests"
-      ? count
-      : count.map((n, i) =>
-          n
-            ? Math.round(
-                rows
-                  .filter(
-                    (r) =>
-                      Math.floor(now / 60000) - Math.floor(r.at / 60000) ===
-                      range - i - 1,
-                  )
-                  .reduce((v, r) => v + r.ms, 0) / n,
-              )
-            : 0,
-        );
+  const data = buckets(minutes, now, range, chart === "duration");
   const max = Math.max(4, Math.ceil(Math.max(...data) / 4) * 4);
   const points = data
     .map((n, i) => [(i * 600) / (range - 1), 122 - (116 * n) / max].join(","))
@@ -92,7 +144,7 @@ export function Dashboard(props: PageProps) {
               <Copy />
             </Button>
           </div>
-          <small>
+          <small title={s.config.models[0].id}>
             {t("Default model", "默认模型")} · {s.config.models[0].id}
           </small>
         </div>
@@ -128,14 +180,14 @@ export function Dashboard(props: PageProps) {
       <div className="stats">
         {(
           [
-            [Activity, t("Requests today", "今日请求"), fmt(today.length)],
+            [Activity, t("Requests today", "今日请求"), fmt(requests)],
             [Waypoints, t("Active now", "当前并发"), s.active],
+            [Check, t("Success today", "今日成功率"), pct(success, requests)],
             [
-              Check,
-              t("Success today", "今日成功率"),
-              pct(today.filter((r) => r.outcome === "ok").length, today.length),
+              Timer,
+              t("Avg. duration", "平均耗时"),
+              requests ? fmt(Math.round(ms / requests)) + " ms" : "—",
             ],
-            [Timer, t("Avg. duration", "平均耗时"), latency(today)],
           ] as const
         ).map(([Icon, label, v]) => (
           <section key={label} className="stat">
@@ -167,6 +219,7 @@ export function Dashboard(props: PageProps) {
             {["requests", "duration"].map((name, i) => (
               <button
                 key={name}
+                aria-pressed={chart === name}
                 className={chart === name ? "chosen" : ""}
                 onClick={() => setChart(name)}
               >
@@ -255,7 +308,7 @@ export function Dashboard(props: PageProps) {
               {s.accounts.slice(0, 4).map((a) => (
                 <div className="weight" key={a.id}>
                   <div className="line spread">
-                    <span>{a.label}</span>
+                    <span title={a.label}>{a.label}</span>
                     <small>
                       {available(s, a)
                         ? pct(a.weight, weights)
@@ -263,6 +316,7 @@ export function Dashboard(props: PageProps) {
                     </small>
                   </div>
                   <progress
+                    aria-label={a.label}
                     max={weights || 1}
                     value={available(s, a) ? a.weight : 0}
                   />
@@ -297,12 +351,19 @@ export function Dashboard(props: PageProps) {
     </>
   );
 }
-function Table({ s, rows, t }: PageProps) {
+function Table({
+  s,
+  rows,
+  t,
+  filtered,
+}: PageProps & { rows: Row[]; filtered?: boolean }) {
   if (!rows.length)
     return (
       <div className="empty small">
         <Inbox />
-        {t("No requests yet", "暂无请求")}
+        {filtered
+          ? t("No matching requests", "没有匹配的请求")
+          : t("No requests yet", "暂无请求")}
       </div>
     );
   return (
@@ -333,7 +394,7 @@ function Table({ s, rows, t }: PageProps) {
                 {s.accounts.find((a) => a.id === r.account)?.label ??
                   (r.account.slice(0, 6) || "—")}
               </td>
-              <td>
+              <td title={r.model}>
                 {r.model}{" "}
                 {r.test && <span className="tag">{t("Test", "测试")}</span>}
               </td>
@@ -357,59 +418,86 @@ function Table({ s, rows, t }: PageProps) {
   );
 }
 export function History(props: PageProps & { usage: boolean }) {
-  const { s, rows, t, usage, run } = props;
+  const { s, t, usage, run } = props;
   const [search, setSearch] = useState(""),
     [range, setRange] = useState("7"),
     [by, setBy] = useState("model"),
-    [limit, setLimit] = useState(100);
-  const account = (r: Row) =>
-    s.accounts.find((a) => a.id === r.account)?.label ??
-    (r.account.slice(0, 6) || "—");
-  const recent = rows.filter(
-    (r) =>
-      r.at >=
-        (range === "today"
-          ? new Date().setHours(0, 0, 0, 0)
-          : Date.now() - Number(range) * 86400000) &&
-      [account(r), r.outcome, r.model, r.id, r.test ? "test" : ""]
-        .join(" ")
-        .toLowerCase()
-        .includes(search.toLowerCase()),
-  );
-  const grouped = new Map<string, Row[]>();
-  recent.forEach((r) => {
-    const k =
-      by === "account"
-        ? account(r) + " · " + r.account.slice(0, 6)
-        : by === "model"
-          ? r.model
-          : new Date(r.at).toLocaleDateString();
-    if (!grouped.has(k)) grouped.set(k, []);
-    grouped.get(k)!.push(r);
-  });
+    [offset, setOffset] = useState(0),
+    [snapshot, freeze] = useState<LogSnapshot | null>(null);
+  const {
+    rows,
+    groups,
+    more,
+    snapshot: boundary,
+    since,
+    current,
+  } = useMetrics(props, usage ? by : "logs", range, search, offset, snapshot);
+  function groupName(key: string) {
+    if (by === "account")
+      return (
+        (s.accounts.find((a) => a.id === key)?.label ?? "—") +
+        " · " +
+        key.slice(0, 6)
+      );
+    if (by === "day") return new Date(key + "T00:00:00").toLocaleDateString();
+    return key;
+  }
+  const totals: Group = [
+    t("Total", "合计"),
+    groups.reduce((n, g) => n + g[1], 0),
+    total(groups.map((g) => g[2])),
+    total(groups.map((g) => g[3])),
+    groups.reduce((n, g) => n + g[4], 0),
+  ];
   const grouping = [
     t("Model", "模型"),
     t("Account", "账号"),
     t("Date", "日期"),
   ];
+  function showPage(next: number) {
+    if (!current || boundary === null) return;
+    freeze({ rowid: boundary, since });
+    setOffset(next);
+    document.querySelector("main")?.scrollTo(0, 0);
+  }
+  function resume() {
+    freeze(null);
+    setOffset(0);
+  }
   return (
     <section>
       <div className="line wrap">
         <input
+          type="search"
+          aria-label={t("Filter requests", "筛选请求")}
           placeholder={t(
             "Filter by account, model or result",
             "按账号、模型或结果筛选",
           )}
           value={search}
-          onChange={(e) => setSearch(e.target.value)}
+          onChange={(e) => {
+            setSearch(e.target.value);
+            resume();
+          }}
         />
-        <select value={range} onChange={(e) => setRange(e.target.value)}>
+        <select
+          aria-label={t("Time range", "时间范围")}
+          value={range}
+          onChange={(e) => {
+            setRange(e.target.value);
+            resume();
+          }}
+        >
           <option value="today">{t("Today", "今天")}</option>
           <option value="1">{t("Last 24 hours", "最近 24 小时")}</option>
           <option value="7">{t("Last 7 days", "最近 7 天")}</option>
         </select>
         {usage ? (
-          <select value={by} onChange={(e) => setBy(e.target.value)}>
+          <select
+            aria-label={t("Group by", "分组方式")}
+            value={by}
+            onChange={(e) => setBy(e.target.value)}
+          >
             {["model", "account", "day"].map((x, i) => (
               <option key={x} value={x}>
                 {grouping[i]}
@@ -419,14 +507,17 @@ export function History(props: PageProps & { usage: boolean }) {
         ) : (
           <Button
             className="ml-auto"
-            disabled={!rows.length}
+            disabled={!rows.length && !search && !offset && range === "7"}
             onClick={() =>
               confirm(
                 t(
                   "Delete all request logs and usage statistics?",
                   "删除全部请求日志和统计数据？",
                 ),
-              ) && run("clear_logs")
+              ) &&
+              void run("clear_logs").then((ok) => {
+                if (ok) resume();
+              })
             }
           >
             <Trash2 />
@@ -434,6 +525,19 @@ export function History(props: PageProps & { usage: boolean }) {
           </Button>
         )}
       </div>
+      {snapshot !== null && (
+        <div className="line spread notice">
+          <span>
+            {t(
+              "Live updates paused while browsing history.",
+              "浏览历史记录时已暂停实时更新。",
+            )}
+          </span>
+          <Button size="sm" onClick={resume}>
+            {t("Resume live", "恢复实时更新")}
+          </Button>
+        </div>
+      )}
       <p>
         {usage
           ? t(
@@ -445,8 +549,31 @@ export function History(props: PageProps & { usage: boolean }) {
               "元数据保留 7 天，不保存提示词和响应内容。",
             )}
       </p>
-      {usage ? (
-        <div className="scroll">
+      {usage && (
+        <div
+          className="usage-summary"
+          role="region"
+          aria-label={t("Usage summary", "用量概览")}
+        >
+          {(
+            [
+              [t("Requests", "请求"), totals[1]],
+              [t("Input tokens", "输入 Token"), totals[2]],
+              [t("Output tokens", "输出 Token"), totals[3]],
+              [t("Missing usage", "缺少用量"), totals[4]],
+            ] as const
+          ).map(([label, value]) => (
+            <div key={label}>
+              <small>{label}</small>
+              <strong>{fmt(value)}</strong>
+            </div>
+          ))}
+        </div>
+      )}
+      {usage && !groups.length ? (
+        <Table {...props} rows={[]} filtered={!!search} />
+      ) : usage ? (
+        <div className="scroll usage-table">
           <table>
             <thead>
               <tr>
@@ -462,33 +589,50 @@ export function History(props: PageProps & { usage: boolean }) {
               </tr>
             </thead>
             <tbody>
-              {[
-                ...grouped.entries(),
-                [t("Total", "合计"), recent] as const,
-              ].map(([k, items], i) => (
-                <tr key={i}>
-                  <td>{k}</td>
-                  <td>{items.length}</td>
-                  <td>{fmt(total(items.map((r) => r.input)))}</td>
-                  <td>{fmt(total(items.map((r) => r.output)))}</td>
-                  <td>
-                    {
-                      items.filter((r) => r.input === null || r.output === null)
-                        .length
-                    }
-                  </td>
-                </tr>
-              ))}
+              {[...groups, totals].map(
+                ([key, count, input, output, missing], i) => (
+                  <tr key={i}>
+                    <td title={i === groups.length ? key : groupName(key)}>
+                      {i === groups.length ? key : groupName(key)}
+                      {i !== groups.length && (
+                        <progress
+                          aria-label={groupName(key)}
+                          value={count}
+                          max={totals[1] || 1}
+                        />
+                      )}
+                    </td>
+                    <td>{count}</td>
+                    <td>{fmt(input)}</td>
+                    <td>{fmt(output)}</td>
+                    <td>{missing}</td>
+                  </tr>
+                ),
+              )}
             </tbody>
           </table>
         </div>
       ) : (
         <>
-          <Table {...props} rows={recent.slice(0, limit)} />
-          {recent.length > limit && (
-            <Button onClick={() => setLimit(limit + 100)}>
-              {t("Show more", "显示更多")}
-            </Button>
+          <Table {...props} rows={rows} filtered={!!search} />
+          {(offset > 0 || more) && (
+            <div className="line pagination">
+              <Button
+                disabled={!current || !offset}
+                onClick={() => showPage(offset - 100)}
+              >
+                {t("Previous", "上一页")}
+              </Button>
+              <span>
+                {t("Page", "页")} {offset / 100 + 1}
+              </span>
+              <Button
+                disabled={!current || !more}
+                onClick={() => showPage(offset + 100)}
+              >
+                {t("Next", "下一页")}
+              </Button>
+            </div>
           )}
         </>
       )}

@@ -17,6 +17,10 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm test
       - run: pnpm build
+      - run: pnpm exec playwright install chromium --only-shell
+      - run: pnpm test:ui
+        env:
+          UI_PREVIEW: "1"
       - run: cargo fmt --all --check
       - run: cargo test --workspace --locked
       - name: Build Windows artifacts

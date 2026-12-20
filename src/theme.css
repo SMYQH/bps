@@ -2,10 +2,10 @@
 @source "./";
 :root {
   color-scheme: light;
-  --bg: #f5f7fa;
-  --side: #edf3f9;
+  --bg: #f6f7f9;
+  --side: #eef2f6;
   --card: #fff;
-  --text: #182331;
+  --text: #1b2533;
   --sub: #526477;
   --line: #dce3eb;
   --blue: #0067bb;
@@ -133,7 +133,8 @@ nav button svg {
   stroke-width: 1.7;
 }
 nav button.selected {
-  background: var(--hover);
+  background: var(--card);
+  box-shadow: 0 1px 3px #132b4610;
   font-weight: 600;
 }
 nav button.selected svg {
@@ -182,6 +183,12 @@ article > div:not([hidden]):not(.line):not(.stats):not(.panels):not(.notice) {
 }
 header {
   margin-bottom: 3px;
+  position: sticky;
+  top: 0;
+  padding: 12px 0;
+  margin-block: -12px -9px;
+  background: var(--bg);
+  z-index: 2;
 }
 h1 {
   font-size: 27px;
@@ -255,9 +262,11 @@ small {
 .hero > div {
   position: relative;
   z-index: 1;
+  width: 52%;
 }
 .hero strong {
-  font-size: 17px;
+  font-size: 18px;
+  letter-spacing: -0.25px;
 }
 .hero code {
   font-size: 14px;
@@ -268,9 +277,9 @@ small {
 }
 .wave {
   position: absolute;
-  right: -2px;
+  right: 0;
   top: 0;
-  width: 53%;
+  width: 48%;
   height: 100%;
 }
 .tag {
@@ -300,7 +309,8 @@ small {
   gap: 14px;
 }
 .stat {
-  padding: 15px 18px;
+  padding: 14px 16px;
+  position: relative;
 }
 .stat .line {
   color: var(--sub);
@@ -309,6 +319,14 @@ small {
 }
 .stat svg {
   color: var(--blue);
+  position: absolute;
+  right: 14px;
+  bottom: 16px;
+  width: 32px;
+  height: 32px;
+  padding: 7px;
+  border-radius: 9px;
+  background: color-mix(in srgb, currentColor 10%, transparent);
 }
 .stat:nth-child(2) svg {
   color: #9164dc;
@@ -321,7 +339,9 @@ small {
 }
 .stat b {
   font-weight: 600;
-  font-size: 25px;
+  font-size: 26px;
+  letter-spacing: -0.45px;
+  margin-right: 32px;
   font-variant-numeric: tabular-nums;
   display: block;
   margin-top: 4px;
@@ -401,18 +421,24 @@ progress::-webkit-progress-value {
   background: var(--blue);
 }
 .charttabs {
-  gap: 18px;
+  gap: 3px;
   margin-top: 8px;
+  padding: 3px;
+  width: fit-content;
+  border-radius: 7px;
+  background: var(--bg);
   color: var(--sub);
   font-size: 12px;
 }
 .charttabs button {
-  padding: 4px 0;
-  border-bottom: 2px solid transparent;
+  padding: 4px 10px;
+  border-radius: 5px;
+  font-weight: 500;
 }
 .charttabs .chosen {
-  border-color: var(--blue);
-  color: var(--text);
+  background: var(--card);
+  box-shadow: 0 1px 3px #0002;
+  color: var(--blue);
 }
 .chart {
   display: flex;
@@ -576,18 +602,19 @@ pre {
   border-radius: 8px;
   box-shadow: 0 8px 28px #0002;
 }
-.shade {
-  position: fixed;
-  inset: 0;
-  z-index: 3;
-  background: #0815244d;
-  display: grid;
-  place-items: center;
-}
-.shade section {
+dialog {
+  margin: auto;
   width: min(465px, 90%);
+  background: transparent;
+  color: var(--text);
+  border-radius: 11px;
   box-shadow: 0 12px 48px #0003;
-  padding: 26px;
+}
+dialog::backdrop {
+  background: #08152459;
+}
+dialog section {
+  padding: 24px;
 }
 @media (max-width: 1010px) {
   .shell {
@@ -605,7 +632,15 @@ pre {
   .stat {
     padding: 12px;
   }
+  .stat svg {
+    position: static;
+    background: none;
+    width: 16px;
+    height: 16px;
+    padding: 0;
+  }
   .stat b {
+    margin-right: 0;
     font-size: 21px;
   }
   .stat .line {
@@ -636,5 +671,147 @@ pre {
   }
   .empty {
     padding: 16px;
+  }
+}
+.hero small,
+.account-card h2,
+.model-tag {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+.account-card .dot,
+.account-card label,
+.weight small {
+  flex-shrink: 0;
+}
+.pool-heading p,
+article > p {
+  margin: 3px 0 0;
+}
+.pool-heading {
+  margin-top: 6px;
+}
+.account-card > .line:last-child,
+.account-choices:not(:empty) {
+  border-top: 1px solid var(--line);
+  padding-top: 14px;
+}
+.account-card > .line:last-child label:first-child,
+.model-fields label:first-child {
+  flex: 1 1 190px;
+}
+.account-card > .line:last-child label:first-child input,
+.model-fields label:first-child input {
+  width: 100%;
+}
+.account-choices label {
+  cursor: pointer;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+.account-choices label:has(:checked) {
+  color: var(--blue);
+  background: var(--tint);
+  border-color: var(--blue);
+}
+.account-choices input {
+  flex-shrink: 0;
+}
+button[data-slot]:enabled:active {
+  transform: scale(0.97);
+}
+@media (prefers-reduced-motion: no-preference) {
+  button[data-slot] {
+    transition:
+      transform 110ms cubic-bezier(0.23, 1, 0.32, 1),
+      background-color 110ms ease;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  button {
+    transition: none;
+  }
+}
+.validation {
+  color: var(--error);
+  font-size: 13px;
+}
+input[aria-invalid="true"] {
+  border-color: var(--error);
+}
+.output {
+  min-height: 112px;
+  line-height: 1.7;
+}
+.pagination {
+  margin-top: 14px;
+  justify-content: flex-end;
+  font-size: 13px;
+  color: var(--sub);
+}
+tbody tr:hover,
+.charttabs button:not(.chosen):hover {
+  background: var(--hover);
+}
+.usage-table tbody tr:last-child {
+  font-weight: 600;
+  background: var(--soft);
+}
+th {
+  background: var(--soft);
+}
+td:first-child,
+th:first-child {
+  padding-left: 12px;
+}
+p,
+.toast,
+.notice {
+  overflow-wrap: anywhere;
+}
+.toast {
+  max-width: min(600px, 90%);
+}
+dialog .line {
+  justify-content: flex-end;
+}
+.usage-summary {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  padding: 16px 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  margin: 18px 0 22px;
+}
+.usage-summary > div {
+  padding: 0 clamp(12px, 1.45vw, 22px);
+}
+.usage-summary > div + div {
+  border-left: 1px solid var(--line);
+}
+.usage-summary strong {
+  font-variant-numeric: tabular-nums;
+  font-size: clamp(18px, 2vw, 24px);
+  display: block;
+  overflow-wrap: anywhere;
+}
+.usage-table progress {
+  display: block;
+  height: 4px;
+  margin: 6px 0 0;
+}
+.usage-table :is(th, td):not(:first-child) {
+  text-align: right;
+  padding-right: 14px;
+}
+@media (min-width: 1011px) and (max-width: 1130px) {
+  .stat b {
+    font-size: 22px;
   }
 }

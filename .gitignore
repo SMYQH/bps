@@ -1,16 +1,10 @@
 # Build output
-/bps
-/bps.exe
 /dist/
 /build/
 
-# Go
 *.exe
-*.test
-*.out
 
 # Local runtime noise
-bps-run.log
 *.log
 
 # Local credentials (the example file contains placeholders only)

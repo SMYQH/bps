@@ -2,7 +2,7 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::{fs, os::windows::process::CommandExt, path::PathBuf, process::Command};
 use storage::{atomic, Store, IO};
-use toml_edit::{value, DocumentMut, Item, Table};
+use toml_edit::{DocumentMut, Item, Table, TableLike};
 
 pub fn detected() -> bool {
     winreg::RegKey::predef(winreg::enums::HKEY_CLASSES_ROOT)
@@ -42,16 +42,52 @@ fn path() -> Result<PathBuf> {
     }
     Ok(home.join("config.toml"))
 }
-pub fn render(original: &str, port: u16, model: &str, key: bool) -> Result<String> {
+fn set_value(
+    table: &mut dyn TableLike,
+    key: &str,
+    value: impl Into<toml_edit::Value>,
+) -> Result<()> {
+    let mut next = value.into();
+    if let Some(item) = table.get_mut(key) {
+        let old = item.as_value_mut().ok_or("invalid_config")?;
+        *next.decor_mut() = old.decor().clone();
+        *old = next;
+    } else {
+        table.insert(key, Item::Value(next));
+    }
+    Ok(())
+}
+fn clear_provider_auth(provider: &mut dyn TableLike) -> Result<bool> {
+    let mut removed = provider.remove("experimental_bearer_token").is_some();
+    removed |= provider.remove("auth").is_some();
+    if provider.get("requires_openai_auth").and_then(Item::as_bool) == Some(true) {
+        provider.remove("requires_openai_auth");
+        removed = true;
+    }
+    for field in ["http_headers", "env_http_headers"] {
+        let Some(headers) = provider.get_mut(field) else {
+            continue;
+        };
+        let headers = headers.as_table_like_mut().ok_or("invalid_config")?;
+        let names: Vec<_> = headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            .map(|(name, _)| name.to_owned())
+            .collect();
+        for name in names {
+            headers.remove(&name);
+            removed = true;
+        }
+    }
+    Ok(removed)
+}
+
+pub fn render(original: &str, port: u16, model: &str, key: bool) -> Result<(String, bool)> {
     let mut doc = original
         .parse::<DocumentMut>()
         .map_err(|_| "invalid_config")?;
     for (k, v) in [("model", model), ("model_provider", "smarter_gpt")] {
-        let mut next = toml_edit::Value::from(v);
-        if let Some(old) = doc.get(k).and_then(Item::as_value) {
-            *next.decor_mut() = old.decor().clone()
-        }
-        doc[k] = Item::Value(next)
+        set_value(doc.as_table_mut(), k, v)?;
     }
     let root = doc
         .as_table_mut()
@@ -59,17 +95,23 @@ pub fn render(original: &str, port: u16, model: &str, key: bool) -> Result<Strin
         .or_insert(Item::Table(Table::new()))
         .as_table_mut()
         .ok_or("invalid_config")?;
-    let mut provider = Table::new();
-    provider["name"] = value("Smarter GPT");
-    provider["base_url"] = value(format!("http://127.0.0.1:{port}/v1"));
-    provider["wire_api"] = value("responses");
-    provider["request_max_retries"] = value(0);
-    provider["stream_max_retries"] = value(0);
+    let provider = root
+        .entry("smarter_gpt")
+        .or_insert(Item::Table(Table::new()))
+        .as_table_like_mut()
+        .ok_or("invalid_config")?;
+    set_value(provider, "name", "Smarter GPT")?;
+    set_value(provider, "base_url", format!("http://127.0.0.1:{port}/v1"))?;
+    set_value(provider, "wire_api", "responses")?;
+    set_value(provider, "request_max_retries", 0)?;
+    set_value(provider, "stream_max_retries", 0)?;
+    let removed_auth = clear_provider_auth(provider)?;
     if key {
-        provider["env_key"] = value("SMARTER_GPT_API_KEY")
+        set_value(provider, "env_key", "SMARTER_GPT_API_KEY")?;
+    } else {
+        provider.remove("env_key");
     }
-    root.insert("smarter_gpt", Item::Table(provider));
-    Ok(doc.to_string())
+    Ok((doc.to_string(), removed_auth))
 }
 fn revision(a: Option<&str>, b: Option<&str>) -> String {
     format!("{:x}", Sha256::digest(serde_json::to_vec(&(a, b)).unwrap()))
@@ -104,58 +146,112 @@ fn summary(text: Option<&str>) -> Result<Value> {
         json!({"model":d.get("model").and_then(Item::as_str),"model_provider":id,"smarter_gpt":p.map(|p|json!({"base_url":endpoint,"env_key":p.get("env_key").and_then(Item::as_str),"wire_api":p.get("wire_api").and_then(Item::as_str),"request_max_retries":p.get("request_max_retries").and_then(Item::as_integer),"stream_max_retries":p.get("stream_max_retries").and_then(Item::as_integer)}))}),
     )
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Backup {
+    path: PathBuf,
+    previous: Previous,
+    hash: String,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+enum Previous {
+    Absent,
+    Contents(String),
+}
+
+fn canonical_target(file: &std::path::Path) -> Result<PathBuf> {
+    // Resolve existing ancestors without creating a missing CODEX_HOME during preview.
+    let mut parent = file.parent().ok_or(IO)?;
+    while !parent.try_exists().map_err(|_| IO)? {
+        parent = parent.parent().ok_or(IO)?;
+    }
+    Ok(parent
+        .canonicalize()
+        .map_err(|_| IO)?
+        .join(file.strip_prefix(parent).map_err(|_| IO)?))
+}
+fn backup_key(file: &std::path::Path) -> Result<String> {
+    Ok(format!(
+        "backup:{:x}",
+        Sha256::digest(file.to_str().ok_or(IO)?)
+    ))
+}
+pub fn has_backup(s: &Store) -> Result<bool> {
+    let Ok(target) = path().and_then(|f| canonical_target(&f)) else {
+        return Ok(false);
+    };
+    Ok(s.get(&backup_key(&target)?)?.is_some())
+}
 fn change(s: &Store, file: &std::path::Path, restore: bool, rev: Option<String>) -> Result<Value> {
     if s.get("mode")?.as_deref() == Some("cc") {
         return Err("cc_managed");
     }
-    let before = read(file)?;
+    let target = canonical_target(file)?;
+    let key = backup_key(&target)?;
+    let before = read(&target)?;
     let cfg = s.config()?;
     let backup = s.dir.join("backups");
     let mut conflict = false;
+    let mut removed_auth = false;
     let after = if restore {
-        let id = s.get("backup")?.ok_or("no_backup")?;
+        let id = s.get(&key)?.ok_or("no_backup")?;
         let id = uuid::Uuid::parse_str(&id).map_err(|_| IO)?;
-        let stored: Value =
+        let stored: Backup =
             serde_json::from_slice(&fs::read(backup.join(format!("{id}.json"))).map_err(|_| IO)?)
-                .map_err(|_| IO)?;
-        conflict = stored["hash"] != revision(before.as_deref(), None);
-        stored["previous"].as_str().map(str::to_owned)
+                .map_err(|_| "invalid_backup")?;
+        if stored.path != target
+            || stored.hash.len() != 64
+            || !stored.hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err("invalid_backup");
+        }
+        conflict = stored.hash != revision(before.as_deref(), None);
+        match stored.previous {
+            Previous::Absent => None,
+            Previous::Contents(text) => Some(text),
+        }
     } else {
-        Some(render(
+        let (text, removed) = render(
             before.as_deref().unwrap_or(""),
             cfg.port,
             &cfg.models[0].id,
             !s.secrets()?.key.is_empty(),
-        )?)
+        )?;
+        removed_auth = removed;
+        Some(text)
     };
     let pair = (before.as_deref(), after.as_deref());
-    let preview = json!({"before":summary(pair.0)?,"after":summary(pair.1)?,"revision":revision(pair.0,pair.1),"conflict":conflict,"same":before==after,"path":file});
+    let content_revision = revision(pair.0, pair.1);
+    let preview = json!({"before":summary(pair.0)?,"after":summary(pair.1)?,"revision":revision(Some(&key),Some(&content_revision)),"conflict":conflict,"removed_auth":removed_auth,"same":before==after,"path":file});
     if let Some(rev) = rev {
-        ensure_revision(pair.0, pair.1, &rev)?;
+        ensure_revision(Some(&key), Some(&content_revision), &rev)?;
         if before == after {
             return Ok(preview);
         }
         fs::create_dir_all(&backup).map_err(|_| IO)?;
         let id = uuid::Uuid::new_v4().to_string();
+        let record = Backup {
+            path: target.clone(),
+            previous: before.clone().map_or(Previous::Absent, Previous::Contents),
+            hash: revision(pair.1, None),
+        };
         atomic(
             &backup.join(format!("{id}.json")),
-            json!({"previous":before,"hash":revision(pair.1,None)})
-                .to_string()
-                .as_bytes(),
+            &serde_json::to_vec(&record).map_err(|_| IO)?,
         )?;
-        fs::create_dir_all(file.parent().ok_or(IO)?).map_err(|_| IO)?;
-        if read(file)? != before {
+        fs::create_dir_all(target.parent().ok_or(IO)?).map_err(|_| IO)?;
+        if canonical_target(file)? != target || read(&target)? != before {
             return Err("stale");
         }
-        s.set("backup", &id)?;
         if let Some(text) = after.as_ref() {
-            atomic(file, text.as_bytes())?
+            atomic(&target, text.as_bytes())?
         } else {
-            fs::remove_file(file).map_err(|_| IO)?
+            fs::remove_file(&target).map_err(|_| IO)?
         }
-        if read(file)? != after {
+        if read(&target)? != after {
             return Err(IO);
         }
+        s.set(&key, &id)?;
     }
     Ok(preview)
 }
@@ -203,6 +299,199 @@ pub fn integration(d: State<Desktop>, action: String) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn apply(s: &Store, file: &std::path::Path, restore: bool) {
+        let preview = change(s, file, restore, None).unwrap();
+        change(
+            s,
+            file,
+            restore,
+            Some(preview["revision"].as_str().unwrap().into()),
+        )
+        .unwrap();
+    }
+    #[test]
+    fn restore_is_scoped_to_the_original_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path().join("data")).unwrap();
+        let a = dir.path().join("a/config.toml");
+        let b = dir.path().join("b/config.toml");
+        apply(&s, &a, false);
+        fs::create_dir_all(b.parent().unwrap()).unwrap();
+        fs::copy(&a, &b).unwrap();
+        assert!(change(&s, &b, true, None).is_err());
+        fs::write(&b, "# second home").unwrap();
+        apply(&s, &b, false);
+        apply(&s, &a, true);
+        assert!(!a.exists());
+        apply(&s, &b, true);
+        assert_eq!(fs::read_to_string(b).unwrap(), "# second home");
+    }
+    #[test]
+    fn preview_cannot_be_applied_to_a_different_empty_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path().join("data")).unwrap();
+        let a = dir.path().join("a/config.toml");
+        let b = dir.path().join("b/config.toml");
+        let preview = change(&s, &a, false, None).unwrap();
+        assert!(!a.parent().unwrap().exists());
+        assert_eq!(
+            change(
+                &s,
+                &b,
+                false,
+                Some(preview["revision"].as_str().unwrap().into())
+            ),
+            Err("stale")
+        );
+        assert!(!b.exists());
+    }
+    #[test]
+    fn corrupt_backups_cannot_delete_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path().join("data")).unwrap();
+        let file = dir.path().join("config.toml");
+        apply(&s, &file, false);
+        let backup = fs::read_dir(s.dir.join("backups"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let original: Value = serde_json::from_slice(&fs::read(&backup).unwrap()).unwrap();
+        let mut missing = original.clone();
+        missing.as_object_mut().unwrap().remove("previous");
+        let mut wrong = original.clone();
+        wrong["previous"] = json!(false);
+        let mut other = original.clone();
+        other["path"] = json!(dir.path().join("another.toml"));
+        let mut bad_hash = original.clone();
+        bad_hash["hash"] = json!("broken");
+        for malformed in [missing, wrong, other, bad_hash, json!({})] {
+            fs::write(&backup, malformed.to_string()).unwrap();
+            assert!(change(&s, &file, true, None).is_err());
+            assert!(file.exists());
+        }
+    }
+    #[test]
+    fn provider_edits_preserve_user_fields_and_comments() {
+        let input = "[model_providers.smarter_gpt]\nbase_url = 'old' # port\nenv_key = 'OLD'\n# headers\nhttp_headers = { Client = 'local' }\n";
+        let (result, removed_auth) = render(input, 9000, "m", false).unwrap();
+        assert!(!removed_auth);
+        assert!(result.contains("# port"));
+        assert!(result.contains("# headers"));
+        assert!(result.contains("http_headers = { Client = 'local' }"));
+        assert!(!result.contains("env_key"));
+        assert!(result.contains("127.0.0.1:9000"));
+        assert_eq!(render(&result, 9000, "m", false).unwrap(), (result, false));
+    }
+    #[test]
+    fn provider_auth_command_is_previewed_removed_and_restorable() {
+        let original = r#"[model_providers.other.auth]
+command = "keep-command"
+[model_providers.smarter_gpt.auth]
+command = "private-command"
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("data")).unwrap();
+        let file = dir.path().join("config.toml");
+        fs::write(&file, original).unwrap();
+        store
+            .save_secrets(&storage::Secrets {
+                key: "synthetic".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let preview = change(&store, &file, false, None).unwrap();
+        assert_eq!(preview["removed_auth"], true);
+        assert!(!preview.to_string().contains("private-command"));
+        apply(&store, &file, false);
+        let applied = fs::read_to_string(&file)
+            .unwrap()
+            .parse::<DocumentMut>()
+            .unwrap();
+        let providers = &applied["model_providers"];
+        assert!(providers["smarter_gpt"].get("auth").is_none());
+        assert_eq!(
+            providers["smarter_gpt"]["env_key"].as_str(),
+            Some("SMARTER_GPT_API_KEY")
+        );
+        assert_eq!(
+            providers["other"]["auth"]["command"].as_str(),
+            Some("keep-command")
+        );
+        apply(&store, &file, true);
+        assert_eq!(fs::read_to_string(file).unwrap(), original);
+    }
+    #[test]
+    fn provider_auth_cleanup_is_scoped_previewed_and_reversible() {
+        let original = r#"[model_providers.other]
+experimental_bearer_token = "unrelated"
+[model_providers.smarter_gpt]
+experimental_bearer_token = "old-token"
+requires_openai_auth = true
+http_headers = { aUtHoRiZaTiOn = "Bearer old-header", Client = "local" }
+[model_providers.smarter_gpt.env_http_headers]
+AUTHORIZATION = "OLD_AUTH_VAR"
+Trace = "TRACE_VAR"
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("data")).unwrap();
+        let file = dir.path().join("config.toml");
+        fs::write(&file, original).unwrap();
+        let preview = change(&store, &file, false, None).unwrap();
+        assert_eq!(preview["removed_auth"], true);
+        assert_eq!(read(&file).unwrap().unwrap(), original);
+        apply(&store, &file, false);
+        let open = read(&file).unwrap().unwrap();
+        let (keyed, removed) = render(original, 8790, "m", true).unwrap();
+        assert!(removed);
+        for credential in ["old-token", "old-header", "OLD_AUTH_VAR"] {
+            assert!(!preview.to_string().contains(credential));
+            assert!(!open.contains(credential));
+            assert!(!keyed.contains(credential));
+        }
+        for text in [&open, &keyed] {
+            assert!(
+                text.contains("unrelated") && text.contains("local") && text.contains("TRACE_VAR")
+            );
+            assert!(!text.contains("requires_openai_auth"));
+        }
+        assert!(!open.contains("env_key"));
+        assert!(keyed.contains("SMARTER_GPT_API_KEY"));
+        assert_eq!(
+            change(&store, &file, false, None).unwrap()["removed_auth"],
+            false
+        );
+        apply(&store, &file, true);
+        assert_eq!(read(&file).unwrap().unwrap(), original);
+    }
+    #[test]
+    fn failed_restore_keeps_original_backup_for_retry() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path().join("local")).unwrap();
+        let file = dir.path().join("config.toml");
+        fs::write(&file, "model = 'original'").unwrap();
+        let apply = |restore| {
+            let preview = change(&s, &file, restore, None).unwrap();
+            change(
+                &s,
+                &file,
+                restore,
+                Some(preview["revision"].as_str().unwrap().into()),
+            )
+        };
+        apply(false).unwrap();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&file)
+            .unwrap();
+        assert!(apply(true).is_err());
+        drop(lock);
+        apply(true).unwrap();
+        assert_eq!(fs::read_to_string(file).unwrap(), "model = 'original'");
+    }
     #[test]
     fn preview_apply_restore() {
         let dir = tempfile::tempdir().unwrap();

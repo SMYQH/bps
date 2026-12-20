@@ -3,6 +3,7 @@
 compile_error!("Smarter GPT targets Windows x64 only");
 mod accounts;
 mod integrations;
+mod metrics;
 mod service;
 mod storage;
 #[cfg(test)]
@@ -14,6 +15,7 @@ mod updater;
 use accounts::*;
 use bridge::Result;
 use integrations::{codex, integration};
+use metrics::metrics;
 use serde_json::{json, Value};
 use service::*;
 use std::path::PathBuf;
@@ -38,7 +40,16 @@ fn main() {
     let state = match storage::Store::open(dir.clone()).and_then(|s| Desktop::new(s, portable)) {
         Ok(d) => d,
         Err(code) => {
-            rfd::MessageDialog::new().set_title("Smarter GPT").set_level(rfd::MessageLevel::Error).set_description(format!("{code}\n{}\nCheck directory permissions and close other instances.\n请检查文件夹权限并关闭其他实例。",dir.display())).show();
+            let hint = match code {
+                "missing_key" => "Restore secrets.json with the configured API key.\n请恢复包含已配置 API 密钥的 secrets.json。",
+                "unrelated_directory" => "Use an empty directory or an existing Smarter GPT data folder.\n请使用空目录或已有的 Smarter GPT 数据目录。",
+                _ => "Check directory permissions and close other instances.\n请检查文件夹权限并关闭其他实例。",
+            };
+            rfd::MessageDialog::new()
+                .set_title("Smarter GPT")
+                .set_level(rfd::MessageLevel::Error)
+                .set_description(format!("{code}\n{}\n{hint}", dir.display()))
+                .show();
             return;
         }
     };

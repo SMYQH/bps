@@ -5,6 +5,7 @@ use reqwest::{Client, Url};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 const CLIENT: &str = "app_fnr0pYvVwwFDocDumLG3H2Bp";
+const TOKEN: &str = "https://auth.openai.com/oauth/token?unified=true";
 const DEVICE: &str = "https://auth.openai.com/basispoints/deviceauth/callback";
 pub const DEVICE_PAGE:&str="https://auth.openai.com/api/accounts/deviceauth/authorize?client_id=app_fnr0pYvVwwFDocDumLG3H2Bp";
 pub const REDIRECT:&str="https://bps.openai.com/basispoints/extension/360590d7-f8f9-4d88-bf75-0edfe0a4b9f3/auth/callback";
@@ -13,8 +14,9 @@ const INVALID: &str = "invalid_oauth";
 #[derive(Clone)]
 pub struct Credentials {
     pub token: String,
-    pub identity: String,
+    pub identity: Option<String>,
     pub expires: Option<i64>,
+    pub refresh_at: Option<i64>,
 }
 fn required<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     v[k].as_str()
@@ -33,16 +35,17 @@ fn timestamp(v: &Value) -> Result<i64> {
 }
 pub fn credentials(v: &Value) -> Result<Credentials> {
     if !v.is_object()
-        || (v.get("tokens").is_some() && v.get("access_token").is_some())
+        || v.get("tokens").is_some()
+        || v.get("auth_mode").is_some()
+        || v.get("client_id").is_some_and(|id| id != CLIENT)
         || !v["OPENAI_API_KEY"].is_null()
     {
         return Err(INVALID);
     }
-    let t = v.get("tokens").unwrap_or(v);
     if v.get("token_type").is_some() && !required(v, "token_type")?.eq_ignore_ascii_case("bearer") {
         return Err(INVALID);
     }
-    let token = required(t, "access_token")?;
+    let token = required(v, "access_token")?;
     if token.starts_with("REPLACE_")
         || token.len() > 32768
         || !token
@@ -57,6 +60,9 @@ pub fn credentials(v: &Value) -> Result<Credentials> {
         .and_then(|s| B64.decode(s).ok())
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
+    if claims.get("client_id").is_some_and(|id| id != CLIENT) {
+        return Err(INVALID);
+    }
     let mut expires = claims["exp"].as_i64();
     let declared = if !v["expires_at"].is_null() {
         Some(timestamp(&v["expires_at"])?)
@@ -78,16 +84,35 @@ pub fn credentials(v: &Value) -> Result<Credentials> {
         None
     };
     expires = expires.into_iter().chain(declared).min();
-    let id = claims["https://api.openai.com/auth"]["chatgpt_account_id"]
+    let refresh_at = expires.and_then(|end| {
+        if v["client_id"] != CLIENT && claims["client_id"] != CLIENT {
+            return None;
+        }
+        required(v, "refresh_token").ok()?;
+        let lead = (v["expires_in"].as_i64().unwrap_or(3600) / 2).clamp(0, 300);
+        let due = end.saturating_sub(lead);
+        match &v["earliest_refresh_at"] {
+            Value::Null => Some(due),
+            earliest => Some(due.max(timestamp(earliest).ok()?)),
+        }
+    });
+    let account = claims["https://api.openai.com/auth"]["chatgpt_account_id"]
         .as_str()
-        .or(t["account_id"].as_str())
-        .or(claims["sub"].as_str())
         .filter(|s| !s.is_empty())
-        .unwrap_or(token);
+        .or_else(|| v["account_id"].as_str().filter(|s| !s.is_empty()));
+    // Workspace members share an account ID. A token rotation preserves the subject.
+    let subject = claims["sub"].as_str().filter(|s| !s.is_empty());
+    let identity = (account.is_some() || subject.is_some()).then(|| {
+        format!(
+            "{:x}",
+            Sha256::digest(json!([account, subject]).to_string())
+        )
+    });
     Ok(Credentials {
         token: token.into(),
-        identity: format!("{:x}", Sha256::digest(id)),
+        identity,
         expires,
+        refresh_at,
     })
 }
 pub struct Browser {
@@ -159,7 +184,7 @@ async fn read(r: reqwest::Response) -> Result<Value> {
 }
 async fn exchange(c: &Client, code: &str, verifier: &str, redirect: &str) -> Result<Value> {
     let r = c
-        .post("https://auth.openai.com/oauth/token?unified=true")
+        .post(TOKEN)
         .form(&[
             ("grant_type", "authorization_code"),
             ("code", code),
@@ -178,6 +203,55 @@ async fn exchange(c: &Client, code: &str, verifier: &str, redirect: &str) -> Res
     v["client_id"] = json!(CLIENT);
     credentials(&v)?;
     Ok(v)
+}
+
+pub async fn refresh(c: &Client, grant: &Value) -> Result<Value> {
+    refresh_at_url(c, grant, TOKEN).await
+}
+
+async fn refresh_at_url(c: &Client, grant: &Value, url: &str) -> Result<Value> {
+    let old = credentials(grant)?;
+    if old.refresh_at.is_none_or(|at| at > Utc::now().timestamp()) {
+        return Err("refresh_not_due");
+    }
+    let response = c
+        .post(url)
+        .timeout(std::time::Duration::from_secs(20))
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("client_id", CLIENT),
+            ("refresh_token", required(grant, "refresh_token")?),
+        ])
+        .send()
+        .await
+        .map_err(|e| {
+            if e.is_connect() {
+                "oauth_network"
+            } else {
+                "refresh_failed"
+            }
+        })?;
+    let mut next = read(response).await?;
+    if next.get("expires_in").is_none() {
+        return Err(INVALID);
+    }
+    for key in ["refresh_token", "id_token", "scope", "account_id"] {
+        if next[key].is_null() && !grant[key].is_null() {
+            next[key] = grant[key].clone();
+        }
+    }
+    if next["client_id"].is_null() {
+        next["client_id"] = json!(CLIENT);
+    }
+    next["obtained_at"] = json!(Utc::now().to_rfc3339());
+    let new = credentials(&next)?;
+    if new.refresh_at.is_none()
+        || new.expires.is_none_or(|end| end <= Utc::now().timestamp())
+        || (old.identity.is_some() && new.identity != old.identity)
+    {
+        return Err(INVALID);
+    }
+    Ok(next)
 }
 pub async fn device(c: &Client, show: impl FnOnce(&str)) -> Result<Value> {
     let start = read(
@@ -223,5 +297,75 @@ pub async fn device(c: &Client, show: impl FnOnce(&str)) -> Result<Value> {
             return Err(INVALID);
         }
         return exchange(c, required(&g, "authorization_code")?, verifier, DEVICE).await;
+    }
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+    use axum::{routing::post, Form, Json, Router};
+    use std::collections::HashMap;
+
+    fn grant() -> Value {
+        json!({"client_id": CLIENT, "access_token":"old", "refresh_token":"rt",
+            "expires_at":1, "account_id":"account", "scope":"openid"})
+    }
+
+    #[test]
+    fn renewal_respects_bps_window_and_requires_client_and_rt() {
+        let mut v = grant();
+        v["expires_at"] = json!(1000);
+        assert_eq!(credentials(&v).unwrap().refresh_at, Some(700));
+        v["earliest_refresh_at"] = json!(900);
+        assert_eq!(credentials(&v).unwrap().refresh_at, Some(900));
+        for key in ["client_id", "refresh_token"] {
+            let mut incomplete = v.clone();
+            incomplete.as_object_mut().unwrap().remove(key);
+            assert_eq!(credentials(&incomplete).unwrap().refresh_at, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_posts_bps_form_and_validates_rotated_grant() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/token", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/token",
+            post(|Form(form): Form<HashMap<String, String>>| async move {
+                assert_eq!(form.len(), 3);
+                assert_eq!(form["client_id"], CLIENT);
+                assert_eq!(form["grant_type"], "refresh_token");
+                let mut reply =
+                    json!({"access_token":"new","token_type":"Bearer","expires_in":3600});
+                match form["refresh_token"].as_str() {
+                    "rt" => reply["refresh_token"] = json!("rotated"),
+                    "reuse" => (),
+                    "changed" => reply["account_id"] = json!("other"),
+                    "expired" => reply["expires_in"] = json!(0),
+                    _ => panic!("unexpected RT"),
+                }
+                Json(reply)
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = crate::client("").unwrap();
+        let mut v = grant();
+        for (rt, expected) in [("rt", "rotated"), ("reuse", "reuse")] {
+            v["refresh_token"] = json!(rt);
+            let next = refresh_at_url(&client, &v, &url).await.unwrap();
+            assert_eq!(next["access_token"], "new");
+            assert_eq!(next["refresh_token"], expected);
+            assert_eq!(next["scope"], "openid");
+            assert!(credentials(&next).unwrap().expires.unwrap() > Utc::now().timestamp());
+            assert_eq!(
+                refresh_at_url(&client, &next, &url).await,
+                Err("refresh_not_due")
+            );
+        }
+        for rt in ["changed", "expired"] {
+            v["refresh_token"] = json!(rt);
+            assert_eq!(refresh_at_url(&client, &v, &url).await, Err(INVALID));
+        }
+        server.abort();
     }
 }

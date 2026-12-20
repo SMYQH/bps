@@ -5,6 +5,15 @@ test("unknown_usage_is_not_zero", () => {
   expect(total([null, 0, 2])).toBe(2);
 });
 test("rolling minutes use exact boundaries", () => {
-  const b = buckets([1, 60000, 119999, 120000], 120000, 2);
+  const b = buckets(
+    [
+      [0, 1, 20],
+      [1, 2, 180],
+      [2, 1, 40],
+    ],
+    120000,
+    2,
+  );
+  expect(buckets([[1, 2, 181]], 120000, 2, true)).toEqual([91, 0]);
   expect(b).toEqual([2, 1]);
 });

@@ -1,5 +1,23 @@
 use super::*;
 #[test]
+fn history_is_bounded_and_ordered() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = storage::Store::open(dir.path().into()).unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    for i in 0..105 {
+        store
+            .record(&bridge::Summary {
+                id: i.to_string(),
+                at: now - i,
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    let rows = store.metrics(&metrics::Query::default()).unwrap().rows;
+    assert_eq!(rows.len(), 100);
+    assert_eq!(rows[0].id, "0");
+}
+#[test]
 fn starts_stopped() {
     assert!(!Service::default().running());
 }
@@ -23,19 +41,22 @@ fn count_final_event_once() {
     s.record(&item).unwrap();
     drop(s);
     let s = storage::Store::open(dir.path().into()).unwrap();
-    let rows = s.metrics().unwrap();
+    let rows = s.metrics(&metrics::Query::default()).unwrap().rows;
     assert_eq!(rows.len(), 1);
     assert!(rows[0].input.is_none());
 }
 #[test]
 fn reject_stale_preview() {
     let original = "# existing\nmodel = 'm'\n[projects.demo]\ntrust_level = 'trusted'\n";
-    let text = integrations::render(original, 8790, "gpt-6.2-sol", true).unwrap();
+    let (text, removed_auth) = integrations::render(original, 8790, "gpt-6.2-sol", true).unwrap();
+    assert!(!removed_auth);
     assert!(text.contains("[projects.demo]"));
     assert!(text.contains("# existing"));
     assert!(text.contains("SMARTER_GPT_API_KEY"));
     assert_eq!(
-        integrations::render(&text, 8790, "gpt-6.2-sol", true).unwrap(),
+        integrations::render(&text, 8790, "gpt-6.2-sol", true)
+            .unwrap()
+            .0,
         text
     );
     assert!(integrations::ensure_revision(Some(original), Some(&text), "wrong").is_err());

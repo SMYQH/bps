@@ -10,6 +10,7 @@ type Preview = {
   revision: string;
   restore: boolean;
   conflict: boolean;
+  removed_auth: boolean;
   same: boolean;
 };
 export function Integrations({ s, run, error, t }: PageProps) {
@@ -30,10 +31,15 @@ export function Integrations({ s, run, error, t }: PageProps) {
     if (
       !view ||
       !confirm(
-        t(
-          "Back up the current config and apply this change?",
-          "备份当前配置并应用此更改？",
-        ),
+        view.removed_auth
+          ? t(
+              "Back up the config, remove existing smarter_gpt authentication and apply these settings?",
+              "备份配置、移除 smarter_gpt 的旧认证设置并应用更改？",
+            )
+          : t(
+              "Back up the current config and apply this change?",
+              "备份当前配置并应用此更改？",
+            ),
       )
     )
       return;
@@ -54,7 +60,11 @@ export function Integrations({ s, run, error, t }: PageProps) {
       <section>
         <div className="line spread">
           <h2>{t("Provider management", "供应商管理")}</h2>
-          <select value={s.mode} onChange={(e) => action(e.target.value)}>
+          <select
+            aria-label={t("Provider management", "供应商管理")}
+            value={s.mode}
+            onChange={(e) => action(e.target.value)}
+          >
             <option value="direct">{t("Direct", "直接管理")}</option>
             <option value="cc">CC Switch</option>
           </select>
@@ -67,7 +77,9 @@ export function Integrations({ s, run, error, t }: PageProps) {
         </p>
         <div className="line wrap">
           <code>{base(s)}</code>
-          <span className="tag">{s.config.models[0].id}</span>
+          <span className="tag model-tag" title={s.config.models[0].id}>
+            {s.config.models[0].id}
+          </span>
           <span className="tag">{s.key ? "API Key" : t("No key", "免密")}</span>
         </div>
       </section>
@@ -168,6 +180,14 @@ export function Integrations({ s, run, error, t }: PageProps) {
           {view && (
             <>
               <p>{view.path}</p>
+              {view.removed_auth && (
+                <div className="notice">
+                  {t(
+                    "Applying these settings removes existing auth commands, bearer tokens, Authorization headers and OpenAI login requirements from smarter_gpt. The backup retains them.",
+                    "应用后将移除 smarter_gpt 的旧认证命令、Bearer 令牌、Authorization 请求头和 OpenAI 登录要求。备份会保留这些设置。",
+                  )}
+                </div>
+              )}
               {view.conflict && (
                 <div className="notice">
                   {t(

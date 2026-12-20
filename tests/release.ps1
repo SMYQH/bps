@@ -1,4 +1,41 @@
 $ErrorActionPreference = "Stop"
+function Test-ApplicationManifest([IO.Stream]$Stream) {
+    $Stream.Position = 0
+    $pe = [System.Reflection.PortableExecutable.PEReader]::new(
+        $Stream, [System.Reflection.PortableExecutable.PEStreamOptions]::LeaveOpen)
+    try {
+        $resources = $pe.GetSectionData($pe.PEHeaders.PEHeader.ResourceTableDirectory.RelativeVirtualAddress)
+        $reader = $resources.GetReader()
+        # Follow the PE resource tree by type, name and language. Windows resource
+        # APIs can hide duplicate entries with the same ID and language.
+        $offset = 0
+        foreach ($id in @(24, 1, $null)) {
+            $reader.Offset = $offset + 12
+            $count = $reader.ReadUInt16() + $reader.ReadUInt16()
+            $entries = @(for ($i = 0; $i -lt $count; $i++) {
+                $key = $reader.ReadUInt32()
+                $value = $reader.ReadUInt32()
+                if ($null -eq $id -or $key -eq $id) { $value }
+            })
+            if ($entries.Count -ne 1 -or ($id -ne 24 -and $count -ne 1)) {
+                throw "Expected exactly one application manifest resource"
+            }
+            $offset = $entries[0] -band 0x7fffffff
+        }
+        $reader.Offset = $offset
+        $data = $pe.GetSectionData($reader.ReadInt32()).GetReader()
+        [xml]$manifest = $data.ReadUTF8($reader.ReadInt32())
+        $assembly = $manifest.assembly
+        $controls = $assembly.dependency.dependentAssembly.assemblyIdentity
+        $level = $assembly.trustInfo.security.requestedPrivileges.requestedExecutionLevel
+        if ($controls.name -ne 'Microsoft.Windows.Common-Controls' -or $controls.version -ne '6.0.0.0' -or
+            $level.level -ne 'asInvoker' -or $level.uiAccess -ne 'false' -or
+            $assembly.application.windowsSettings.longPathAware.InnerText -ne 'true') {
+            throw "Missing Common Controls v6, asInvoker or longPathAware in application manifest"
+        }
+    } finally { $pe.Dispose() }
+}
+
 $root = Join-Path $PSScriptRoot "../release"
 $zip = Join-Path $root "Smarter-GPT-x64-portable.zip"
 $installer = Join-Path $root "Smarter-GPT-x64-setup.exe"
@@ -15,6 +52,7 @@ try {
     $buffer.Position = 60
     $buffer.Position = $reader.ReadInt32() + 4
     if ($reader.ReadUInt16() -ne 0x8664) { throw "Expected AMD64 PE" }
+    Test-ApplicationManifest $buffer
     $buffer.Position = 0
     if ((Get-FileHash -InputStream $buffer).Hash -ne (Get-FileHash (Join-Path $PSScriptRoot '../target/release/smarter-gpt.exe')).Hash) { throw "Portable executable differs from build" }
 } finally { $archive.Dispose() }
@@ -22,4 +60,4 @@ $files = Get-ChildItem $root -Force
 foreach ($file in $files) {
     if ($file.Name -cnotin @("Smarter-GPT-x64-portable.zip","Smarter-GPT-x64-setup.exe","Smarter-GPT-x64-setup.exe.sig","latest.json")) { throw "Unexpected release file" }
 }
-Write-Output 'Portable AMD64 and artifact allowlist passed.'
+Write-Output 'Portable AMD64, application manifest and artifact allowlist passed.'

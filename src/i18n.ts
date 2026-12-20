@@ -6,6 +6,10 @@ export function locale(preference: string, system: string) {
     : preference;
 }
 export const errors: Record<string, [string, string]> = {
+  missing_key: [
+    "Restore secrets.json to use the configured API key.",
+    "请恢复 secrets.json 以使用已配置的 API 密钥。",
+  ],
   storage_error: ["Could not read or write local data.", "无法读写本地数据。"],
   port_busy: [
     "Port is busy. Select another in Settings.",
@@ -33,14 +37,19 @@ export const errors: Record<string, [string, string]> = {
     "请选择链接并按 Ctrl+C 复制。",
   ],
   oauth_rejected: ["Authorization rejected.", "授权被拒绝。"],
+  refresh_failed: ["Refresh failed. Sign in again.", "续期失败，请重新登录。"],
   oauth_network: [
     "Cannot reach OAuth service. Check proxy settings.",
     "无法连接授权服务，请检查代理设置。",
   ],
   invalid_json: ["Invalid JSON.", "JSON 格式无效。"],
   invalid_oauth: [
-    "Expected a BPS OAuth file. Codex auth.json is excluded.",
-    "请选择 BPS OAuth 文件，不能使用 Codex auth.json。",
+    "Use a BPS OAuth file with a top-level access_token. Codex login files are excluded.",
+    "请选择顶层包含 access_token 的 BPS OAuth 文件，不能使用 Codex 登录文件。",
+  ],
+  duplicate: [
+    "Conflicting credentials. Check existing accounts before importing again.",
+    "凭据冲突。请检查已有账号后再导入。",
   ],
   browser_proxy: [
     "Browser login requires direct access or HTTP / SOCKS5 without credentials.",
@@ -62,6 +71,11 @@ export const errors: Record<string, [string, string]> = {
     "请使用唯一模型 ID 和支持的推理强度。",
   ],
   stale: ["Configuration changed. Preview again.", "配置已改变，请重新预览。"],
+  invalid_backup: [
+    "Invalid backup or wrong Codex profile. Restore blocked.",
+    "备份无效或 Codex 配置路径不匹配，已阻止恢复。",
+  ],
+  no_backup: ["No backup for this Codex profile.", "当前 Codex 配置没有备份。"],
   invalid_config: [
     "Cannot safely edit this TOML file.",
     "无法安全编辑此 TOML 文件。",

@@ -6,13 +6,13 @@ Smarter GPT is a Windows x64 desktop bridge for Codex. It accepts local Response
 
 Install the NSIS package or extract the entire portable ZIP into a writable directory. Windows needs the Microsoft Edge WebView2 Runtime. Keep the portable marker and any bundled WebView2 loader alongside the executable.
 
-1. Open **Accounts**. Use device authorization, the isolated WebView2 sign-in window, your default browser, a generated sign-in link or an authorized BPS OAuth JSON file. Sign in again to renew expired credentials. Confirm replacement when the same account is detected.
+1. Open **Accounts**. Use device authorization, the isolated WebView2 sign-in window, your default browser, a generated sign-in link or an authorized BPS OAuth JSON file. Confirm replacement when the same account is detected.
 2. Check **Models**. Put your default model first. Adjust the allowed accounts and reasoning effort for each model. The initial model IDs are examples from this repository. Upstream access depends on your account.
 3. Open **Settings** to configure the port, concurrency, optional Bearer key, upstream proxy, language and Windows startup. Stop the proxy before changing settings or models.
 4. Select **Start proxy**. The default endpoint is `POST http://127.0.0.1:8790/v1/responses`. Use `http://127.0.0.1:8790/v1` as the client base URL.
 5. Configure **Integrations**. Use **API test** to send a real prompt only when ready to consume account usage.
 
-The proxy starts manually. Closing the window keeps it in the tray. Exit from the tray or sidebar. During active requests you can wait, cancel requests or abandon the operation. Cancellation cannot undo upstream usage.
+The proxy starts manually and reloads account files on each start. Closing the window keeps it in the tray. Exit from the tray or sidebar. During active requests you can wait up to 180 seconds, cancel requests or abandon the operation. Cancellation cannot undo upstream usage.
 
 ## Browser sign-in
 
@@ -24,10 +24,21 @@ The default browser uses its own network settings. Smarter GPT uses the configur
 
 - Local authentication defaults to off. Other local processes can then use your accounts. The server only binds IPv4 loopback and rejects requests carrying browser origin headers.
 - Credentials are plaintext JSON under `accounts`. The local key and upstream proxy live in `secrets.json`. The app restricts its data directory to the current Windows user. Copying that directory also copies credentials and full Codex configuration backups.
-- Installed data lives under `%LOCALAPPDATA%\Smarter GPT`. Portable data lives in `data` beside the executable. Each directory has its own instance lock. A failed directory check stops startup.
+- Installed data lives under `%LOCALAPPDATA%\com.smyqh.smarter-gpt\data`. The uninstaller's data removal option deletes this directory, including credentials and Codex backups. Earlier development builds used `%LOCALAPPDATA%\Smarter GPT`. No automatic migration runs. Portable data lives in `data` beside the executable. Start with an empty folder. Keep the `.smarter-gpt` marker and the instance lock with the data. Startup rejects unrelated nonempty directories. If a configured key is missing, restore `secrets.json` from your backup.
 - SQLite stores settings, account labels and request metadata. Logs expire after seven days. Clearing logs also clears token totals. Missing upstream usage stays unknown. Prompts, responses and session identifiers are excluded from request logs.
-- No automatic token refresh. The app never imports Codex login state. Use the separate BPS credential format shown in [oauth.example.json](oauth.example.json). A declared lifetime requires a fixed acquisition time or an absolute expiry.
+- Paging through request logs pauses live updates. Select **Resume live** or change the filter to see new completions.
+- Import flat BPS OAuth files with a top-level `access_token`, as shown in [oauth.example.json](oauth.example.json). Codex login files, nested `tokens` and mismatched OAuth client IDs are rejected. A declared lifetime requires a fixed acquisition time or an absolute expiry.
+- Matching account identities or access tokens require replacement confirmation. If an import matches two saved accounts, resolve the conflict before importing. When files contain identical tokens, only the first account can use that token.
+- When available, the token subject and workspace ID together identify a member. If copied files share an identity, access token or refresh token, renewal pauses until you remove the duplicate. The app rejects imports with a pending, rotated or failed refresh token.
 - Set a direct connection or an HTTP, HTTPS, SOCKS5 or SOCKS5H proxy. Browser sign-in supports direct access, HTTP or SOCKS5 without proxy credentials. Device authorization uses the app proxy for the OAuth requests and the default browser for manual approval.
+
+### Automatic renewal
+
+The desktop app is the only BPS service in this branch. To migrate an existing `oauth.json`, use **Accounts** and **Import OAuth JSON**. The app manages a private copy. Avoid sharing a refresh token between installations because the issuer can replace it on use.
+
+**Auto-renewal** requires a refresh token, a known expiry and the BPS client ID in the file or access token. The running proxy checks enabled, nonduplicate accounts on startup and every 30 seconds. Renewal starts up to five minutes before expiry and respects `earliest_refresh_at`. An expired account can be imported with a renewable grant and becomes available after renewal.
+
+The app saves the new credentials atomically before routing new requests. If the issuer omits a replacement refresh token, the existing one remains in use. A connection failure allows another attempt. A rejected or interrupted exchange can leave the old token unusable. The app records a fingerprint in SQLite to avoid replaying it. Sign in again if **Refresh failed** appears. Accounts marked **Manual renewal** require a new login when their access token expires.
 
 ## Routing and protocol
 
@@ -35,17 +46,31 @@ New sessions use smooth weighted round robin with weights from 1 to 100. The bri
 
 Existing sessions keep their account while eligible. Disabled, invalid, expired, cooling, full or model-ineligible accounts are skipped. A replacement becomes the preferred account. Each account defaults to four concurrent requests. The bridge can try another eligible account during the WebSocket handshake. It never retries after attempting to submit a generation.
 
+Disabling and re-enabling an account preserves its remaining cooldown in the running app. Replacing its access token clears the old cooldown.
+
+After an upstream `request_rejected` error, the app blocks that access token in memory until exit. Other eligible tokens remain available for subsequent requests. If only rejected tokens qualify, the bridge returns HTTP 409 without opening a WebSocket.
+
 Send expanded history and set `stream` to true for SSE. Text, HTTPS images, client function and custom tools, and locally validated structured output are supported. The bridge never executes client tools. Hosted tools, base64 images and `previous_response_id` are unsupported. Use the models page to add the exact model IDs requested by clients.
+
+The bridge cannot enforce `max_output_tokens`. Supplying a non-null limit returns HTTP 400 with `unsupported_max_output_tokens` before opening an upstream connection.
+
+The bridge forwards the client's `context_management` array, including an empty array. Missing or null settings use a compaction threshold of 200,000 tokens. Native `update_plan` calls require one matching client function. The bridge normalizes step names and statuses and validates the result against the declared schema.
+
+Historical `configuration_update` items support only `reasoning.effort` and optional `reasoning.mode` set to `standard`. Unsupported changes return HTTP 400. Historical tool updates may change a contract only when the tool name and namespace still match. The upstream tool catalog excludes client metadata. The bridge rejects unfinished calls in completed responses.
+
+Structured answers are validated as a single JSON value across all final message parts. Tool turns can include progress text. Explicit `final_answer` messages still require validation on those turns. Until completion, response snapshots omit tool calls and withhold structured messages. Refusals retain their own event type.
 
 ## Codex
 
 Direct mode previews the managed settings in `CODEX_HOME/config.toml` or the user's `.codex/config.toml`. Confirm to save a full backup, update the dedicated `smarter_gpt` provider and select the default model. Restore also replaces the entire file. Review conflict warnings first. With local authentication enabled, supply `SMARTER_GPT_API_KEY` to the Codex process. Restart Codex after applying changes.
 
+Each configuration path has its own restore point. The preview warns when applying settings will remove an existing auth command, bearer token, Authorization headers or an OpenAI login requirement from `smarter_gpt`. The backup retains those settings. Other custom fields and comments are preserved. Restore rejects malformed records and backups from other paths. Older backups without a path remain in `backups` for manual recovery.
+
 CC Switch mode disables direct writes. Confirm that the provider is absent before importing. Complete confirmation and selection inside CC Switch. The deep link carries a placeholder. Enter any required local key directly in CC Switch. The [provider importer](https://github.com/farion1231/cc-switch/blob/main/src-tauri/src/deeplink/provider.rs) generates a new Codex provider ID. Edit existing entries there to update them. Reset the import guard only after cancellation or removal.
 
 ## Develop and verify
 
-Use Windows x64, Rust stable with a native linker, WebView2, Node.js 24, pnpm 11 and PowerShell 7. Python 3.13 runs the source boundary check. The desktop build, CI and release packages are independent of Go. Existing Go sources and old launcher scripts are retained as protocol references.
+Use Windows x64, Rust stable with a native linker, WebView2, Node.js 24, pnpm 11 and PowerShell 7. Python 3.13 runs the source boundary check.
 
 ```powershell
 pnpm install --frozen-lockfile
@@ -54,6 +79,8 @@ pnpm tauri dev
 
 ```powershell
 pnpm test
+pnpm exec playwright install chromium --only-shell
+pnpm test:ui
 pnpm build
 cargo fmt --all --check
 cargo test --workspace --locked
@@ -62,11 +89,27 @@ pwsh -File scripts/package-windows.ps1
 pwsh -File tests/release.ps1
 ```
 
-Optional checks with an installed Codex use an isolated temporary home and synthetic loopback servers.
+Browser tests exercise all eight screens with synthetic Tauri commands and events. They cover English and Chinese at 1150 × 770 and 840 × 580. Optional checks with an installed Codex use an isolated temporary home and synthetic loopback servers.
 
 ```powershell
 python tests/codex_probe.py
 cargo test -p bridge --test responses installed_codex_roundtrip -- --ignored
+```
+
+### Local test with real BPS credentials
+
+Both local tests import credentials into a temporary data directory, reopen the store, start the desktop proxy, make one real generation with the default model, check the response and request log, and stop the proxy. Each run consumes account usage. Normal test runs skip both. Even with `--ignored`, both exit before reading credentials when `CI` or `GITHUB_ACTIONS` is set.
+
+For an existing BPS `oauth.json` at the repository root, run the following test. It skips when the file is absent. If renewal is due, it uses the desktop exchange and writes the renewed grant back to `oauth.json` atomically. Use a dedicated grant that no other instance refreshes.
+
+```powershell
+cargo test -p smarter-gpt --locked local_oauth_roundtrip -- --ignored --nocapture
+```
+
+To test without exchanging the refresh token, copy `.env.example` to `.env` at the repository root. Set `AT` to a valid BPS access token and `RT` to its refresh token. Both tokens stay in the temporary account file and only the access token goes upstream. Git ignores `.env` and `oauth.json`.
+
+```powershell
+cargo test -p smarter-gpt --locked local_bps_roundtrip -- --ignored
 ```
 
 ## Release

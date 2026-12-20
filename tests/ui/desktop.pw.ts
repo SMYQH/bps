@@ -1,0 +1,492 @@
+import { test, expect } from "@playwright/test";
+import { button, calls, desktop, openPage, pages, zh } from "./desktop";
+
+for (const narrow of [false, true]) {
+  for (const language of ["zh", "en"]) {
+    for (const [i, name] of (language === "zh" ? zh : pages).entries()) {
+      test(
+        name + (narrow ? " · compact dark" : " · desktop light"),
+        async ({ page }) => {
+          const errors: string[] = [];
+          page.on("pageerror", (e) => errors.push(e.message));
+          if (narrow) await page.setViewportSize({ width: 840, height: 580 });
+          await page.emulateMedia({
+            colorScheme: narrow ? "dark" : "light",
+            reducedMotion: "reduce",
+          });
+          await desktop(page, { language, stress: narrow });
+          await openPage(page, name);
+          await expect(page.locator("nav [aria-current]")).toHaveText(name);
+          await expect(
+            page.locator("main section:visible").first(),
+          ).toBeVisible();
+          await page.evaluate(() => document.fonts.ready);
+          if (i === 0)
+            await expect(page.locator(".stat b").first()).toHaveText("105");
+          if (i === 2) await expect(page.locator("tbody tr")).toHaveCount(100);
+          if (i === 3) await expect(page.locator("tbody tr")).toHaveCount(2);
+          const overflow = await page
+            .locator("main,aside,article,section:visible")
+            .evaluateAll((els) =>
+              els
+                .filter((el) => el.scrollWidth > el.clientWidth + 1)
+                .map((el) => el.tagName + " " + el.className),
+            );
+          expect(overflow).toEqual([]);
+          expect(errors).toEqual([]);
+          if (process.env.UI_CAPTURE)
+            await page.screenshot({
+              path:
+                "target/" +
+                process.env.UI_CAPTURE +
+                "-" +
+                language +
+                "-" +
+                (narrow ? "compact" : "wide") +
+                "-" +
+                i +
+                ".png",
+            });
+        },
+      );
+    }
+  }
+}
+test("dashboard uses aggregated counts and updates chart range", async ({
+  page,
+}) => {
+  await desktop(page);
+  await expect(page.locator(".stat b").first()).toHaveText("105");
+  await page.getByLabel("Time range").selectOption("15");
+  await button(page, "Duration (ms)").click();
+  await expect(button(page, "Duration (ms)")).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await expect(page.locator(".chart rect")).toHaveCount(15);
+  await button(page, "View all").click();
+  await expect(page.locator("h1")).toHaveText("Request logs");
+});
+test("accounts explain rejected grants and paused renewal", async ({
+  page,
+}) => {
+  await desktop(page, {
+    status: { abc123: [0, 0, true] },
+    accounts: [
+      {
+        id: "abc123",
+        label: "Work",
+        enabled: true,
+        weight: 1,
+        expires: null,
+        invalid: false,
+        duplicate: false,
+        refresh: "conflict",
+      },
+    ],
+  });
+  await openPage(page, "Accounts");
+  await expect(
+    page.getByText("Request rejected", { exact: true }),
+  ).toBeVisible();
+  await expect(page.getByText(/remove duplicate credentials/i)).toBeVisible();
+  await expect(page.locator(".account-card .dot.live")).toHaveCount(0);
+});
+test("empty dashboard links directly to account setup", async ({ page }) => {
+  await desktop(page, { empty: true });
+  await button(page, "Add account").click();
+  await expect(button(page, "Generate link")).toBeVisible();
+});
+test("open access needs consent and Escape restores focus", async ({
+  page,
+}) => {
+  await desktop(page);
+  await button(page, "Start proxy").click();
+  await expect(page.getByRole("alertdialog")).toHaveAccessibleName(
+    "Start without an API key?",
+  );
+  await page.keyboard.press("Escape");
+  await expect(button(page, "Start proxy")).toBeFocused();
+  await button(page, "Start proxy").click();
+  await button(page, "Continue").click();
+  await expect(button(page, "Stop proxy")).toBeVisible();
+});
+test("active requests require deliberate abort", async ({ page }) => {
+  await desktop(page, { running: true, active: 1 });
+  await button(page, "Stop proxy").click();
+  await button(page, "Cancel").click();
+  expect(await calls(page, "stop_bridge")).toHaveLength(0);
+  await button(page, "Stop proxy").click();
+  await button(page, "Abort requests and continue").click();
+  await expect(button(page, "Start proxy")).toBeVisible();
+  expect(await calls(page, "stop_bridge")).toEqual([{ force: true }]);
+});
+for (const method of ["Generate link", "Default browser"]) {
+  test(
+    method + " accepts a corrected redirect after navigation",
+    async ({ page }) => {
+      await desktop(page);
+      await openPage(page, "Accounts");
+      await button(page, method).click();
+      await expect(
+        page.getByLabel("Sign-in link", { exact: true }),
+      ).toHaveValue("https://example.invalid/authorize");
+      await openPage(page, "Dashboard");
+      await openPage(page, "Accounts");
+      await button(page, "Open default browser").click();
+      const redirect = page.getByLabel("Redirect URL");
+      await expect(redirect).toHaveAttribute("type", "password");
+      await redirect.fill("invalid");
+      await button(page, "Finish sign-in").click();
+      await expect(redirect).toBeFocused();
+      await redirect.fill("https://example.invalid/redirect");
+      await button(page, "Finish sign-in").click();
+      await expect(page.getByRole("status")).toContainText("Account added");
+      expect(await calls(page, "open_login_link")).toHaveLength(1);
+      expect(await calls(page, "login")).toEqual([
+        { method: method === "Generate link" ? "link" : "default" },
+      ]);
+    },
+  );
+}
+for (const method of ["Device code", "Isolated browser"]) {
+  test(method + " can be cancelled", async ({ page }) => {
+    await desktop(page);
+    await openPage(page, "Accounts");
+    await button(page, method).click();
+    if (method === "Device code")
+      await expect(page.getByText("CODE-123")).toBeVisible();
+    await button(page, "Cancel").click();
+    await expect(button(page, method)).toBeEnabled();
+    expect(await calls(page, "cancel_login")).toHaveLength(1);
+  });
+}
+test("copied credentials are excluded from available accounts", async ({
+  page,
+}) => {
+  await desktop(page, {
+    accounts: [
+      {
+        id: "abc123",
+        label: "Original",
+        refresh: "auto",
+        enabled: true,
+        invalid: false,
+        duplicate: false,
+        expires: null,
+        weight: 1,
+      },
+      {
+        id: "def456",
+        label: "Copy",
+        refresh: "auto",
+        enabled: true,
+        invalid: false,
+        duplicate: true,
+        expires: null,
+        weight: 1,
+      },
+    ],
+  });
+  await expect(page.getByText("1 / 2 available")).toBeVisible();
+  await openPage(page, "Accounts");
+  await expect(page.getByText("Duplicate token")).toBeVisible();
+  await expect(page.getByText(/Auto-renewal/)).toHaveCount(1);
+});
+test("accounts distinguish automatic and manual renewal", async ({ page }) => {
+  await desktop(page, { language: "zh", running: true });
+  await openPage(page, "账号");
+  await expect(page.getByText(/· 自动续期/)).toBeVisible();
+  await expect(page.getByText(/· 手动续期/)).toBeVisible();
+});
+test("account weight editing preserves other fields", async ({ page }) => {
+  await desktop(page);
+  await openPage(page, "Accounts");
+  await page.getByLabel("Weight").first().fill("8");
+  await button(page, "Save").first().click();
+  expect(await calls(page, "edit_account")).toEqual([
+    { id: "abc123", label: "Research", enabled: true, weight: 8 },
+  ]);
+});
+test("log navigation stays stable while new requests finish", async ({
+  page,
+}) => {
+  await page.clock.setFixedTime(new Date("2026-12-19T23:59:59"));
+  await desktop(page);
+  await openPage(page, "Request logs");
+  const rows = page.locator("tbody tr");
+  await expect(rows).toHaveCount(100);
+  const since = await page.evaluate(() => Date.now() - 7 * 86400000);
+  await page.clock.setFixedTime(new Date("2026-12-20T00:00:01"));
+  await button(page, "Next").click();
+  await expect(rows).toHaveCount(5);
+  expect((await calls(page, "metrics")).at(-1)).toMatchObject({
+    query: { since },
+  });
+  await page.evaluate(() =>
+    (window as unknown as { finishRequest: () => void }).finishRequest(),
+  );
+  await button(page, "Previous").click();
+  await expect(rows).toHaveCount(100);
+  await expect(rows.first()).not.toContainText("latest-model");
+  await button(page, "Resume live").click();
+  await expect(rows.first()).toContainText("latest-model");
+  expect((await calls(page, "metrics")).at(-1)).toMatchObject({
+    query: { since: since + 2000 },
+  });
+});
+test("a pending search cannot page through the previous results", async ({
+  page,
+}) => {
+  await desktop(page);
+  await openPage(page, "Request logs");
+  const next = button(page, "Next");
+  await expect(next).toBeEnabled();
+  await page.getByRole("searchbox").fill("archived");
+  await next.evaluateAll((nodes) =>
+    (nodes[0] as HTMLButtonElement | undefined)?.click(),
+  );
+  await expect(page.locator("tbody tr")).toHaveCount(1);
+  await expect(button(page, "Resume live")).toHaveCount(0);
+});
+test("logs page, filter, no matches and clear", async ({ page }) => {
+  await desktop(page);
+  await openPage(page, "Request logs");
+  await expect(page.locator("tbody tr")).toHaveCount(100);
+  await button(page, "Next").click();
+  await expect(page.locator("tbody tr")).toHaveCount(5);
+  const search = page.getByRole("searchbox");
+  await search.fill("missing");
+  await expect(page.getByText("No matching requests")).toBeVisible();
+  await search.fill("archived");
+  await expect(page.locator("tbody tr")).toHaveCount(1);
+  page.once("dialog", (d) => d.accept());
+  await button(page, "Clear all").click();
+  await search.fill("");
+  await expect(page.getByText("No requests yet")).toBeVisible();
+});
+test("usage totals include every page and unknown counts", async ({ page }) => {
+  await desktop(page);
+  await openPage(page, "Token usage");
+  await page.getByLabel("Group by").selectOption("account");
+  await expect(page.locator("tbody")).toContainText("Research");
+  await expect(page.locator("tbody tr").last().locator("td")).toHaveText([
+    "Total",
+    "105",
+    "1,155",
+    "336",
+    "21",
+  ]);
+});
+test("removing the selected model resets the test target", async ({ page }) => {
+  await desktop(page);
+  await openPage(page, "Models");
+  await button(page, "Remove model").first().click();
+  await button(page, "Save models").click();
+  await openPage(page, "API test");
+  await button(page, "Start proxy").click();
+  await button(page, "Continue").click();
+  await page.getByPlaceholder("Enter a prompt").fill("Hello");
+  page.once("dialog", (d) => d.accept());
+  await button(page, "Send request").click();
+  await expect(page.locator("pre")).toHaveText("Hello world");
+  expect(await calls(page, "playground")).toEqual([
+    { model: "gpt-6.2-astra", prompt: "Hello" },
+  ]);
+});
+test("reject duplicate model IDs before saving", async ({ page }) => {
+  await desktop(page);
+  await openPage(page, "Models");
+  await page.getByLabel("Model ID").fill("gpt-6.2-sol");
+  await expect(button(page, "Save models")).toBeDisabled();
+  await expect(page.getByText("Model IDs must be unique.")).toBeVisible();
+});
+test("settings enforce port bounds and persist language", async ({ page }) => {
+  await desktop(page);
+  await openPage(page, "Settings");
+  await page.getByLabel("Port", { exact: true }).fill("65536");
+  await expect(button(page, "Save settings")).toBeDisabled();
+  await page.getByLabel("Port", { exact: true }).fill("9000");
+  await page.getByLabel("Language").selectOption("zh");
+  await button(page, "Save settings").click();
+  await expect(page.locator("h1")).toHaveText("设置");
+});
+test("running proxy prevents configuration writes", async ({ page }) => {
+  await desktop(page, { running: true });
+  await openPage(page, "Settings");
+  await expect(button(page, "Save settings")).toBeDisabled();
+  await openPage(page, "Models");
+  await expect(button(page, "Save models")).toBeDisabled();
+});
+test("direct apply warns before removing existing authentication", async ({
+  page,
+}) => {
+  await desktop(page);
+  await openPage(page, "Integrations");
+  await button(page, "Preview changes").click();
+  await expect(page.getByText(/Authorization headers/)).toBeVisible();
+  let confirmation = "";
+  page.once("dialog", async (dialog) => {
+    confirmation = dialog.message();
+    await dialog.dismiss();
+  });
+  await button(page, "Back up and apply").click();
+  expect(confirmation).toContain("remove existing smarter_gpt authentication");
+  expect(await calls(page, "codex")).toEqual([{ restore: false }]);
+  page.once("dialog", (dialog) => dialog.accept());
+  await button(page, "Back up and apply").click();
+  expect(await calls(page, "codex")).toEqual([
+    { restore: false },
+    { restore: false, revision: "preview-1" },
+  ]);
+});
+test("direct restore previews conflict before write", async ({ page }) => {
+  await desktop(page);
+  await openPage(page, "Integrations");
+  await button(page, "Preview restore").click();
+  await expect(page.getByText(/File changed since backup/)).toBeVisible();
+  page.once("dialog", (d) => d.accept());
+  await button(page, "Back up and restore").click();
+  expect(await calls(page, "codex")).toEqual([
+    { restore: true },
+    { restore: true, revision: "preview-1" },
+  ]);
+});
+test("CC Switch blocks duplicate imports and direct writes", async ({
+  page,
+}) => {
+  await desktop(page);
+  await openPage(page, "Integrations");
+  await page.getByLabel("Provider management").selectOption("cc");
+  await expect(button(page, "Preview changes")).toHaveCount(0);
+  page.once("dialog", (d) => d.accept());
+  await button(page, "Import into CC Switch").click();
+  await expect(button(page, "Cancelled or removed")).toBeVisible();
+  await expect(button(page, "Import into CC Switch")).toHaveCount(0);
+});
+test("portable update opens downloads without installer", async ({ page }) => {
+  await desktop(page, { update: "2.0.0" });
+  await button(page, "Download ZIP").click();
+  expect(await calls(page, "integration")).toEqual([{ action: "download" }]);
+  expect(await calls(page, "finish")).toEqual([]);
+});
+test("request burst skips history on settings screen", async ({ page }) => {
+  await desktop(page);
+  await openPage(page, "Settings");
+  const before = (await calls(page, "metrics")).length;
+  await page.evaluate(() => {
+    for (let i = 0; i < 40; i++) (window as any).emit("request-finished");
+  });
+  await expect(page.locator("h1")).toHaveText("Settings");
+  expect(await calls(page, "metrics")).toHaveLength(before);
+});
+
+test("usage shows reported tokens separately and marks missing usage", async ({
+  page,
+}) => {
+  await desktop(page);
+  await openPage(page, "Token usage");
+  const summary = page.getByRole("region", { name: "Usage summary" });
+  await expect(summary).toContainText("1,155");
+  await expect(summary).toContainText("336");
+  await expect(summary).toContainText("21");
+  await page.getByRole("searchbox").fill("absent");
+  await expect(page.getByText("No matching requests")).toBeVisible();
+});
+test("empty usage distinguishes missing totals from zero", async ({ page }) => {
+  await desktop(page, { empty: true });
+  await openPage(page, "Token usage");
+  await expect(page.getByText("No requests yet")).toBeVisible();
+  await expect(
+    page.getByRole("region", { name: "Usage summary" }),
+  ).toContainText("—");
+});
+test("installed update requires confirmation and waits for active requests", async ({
+  page,
+}) => {
+  await desktop(page, {
+    portable: false,
+    update: "2.0.0",
+    running: true,
+    active: 2,
+  });
+  await button(page, "Install update").click();
+  await expect(page.getByRole("alertdialog")).toHaveAccessibleName(
+    "Install signed update?",
+  );
+  expect(await calls(page, "finish")).toHaveLength(0);
+  await button(page, "Wait and continue").click();
+  expect(await calls(page, "finish")).toEqual([
+    { version: "2.0.0", force: false },
+  ]);
+});
+test("unregistered CC Switch prevents opening an import", async ({ page }) => {
+  await desktop(page, { mode: "cc", cc: false });
+  await openPage(page, "Integrations");
+  await expect(button(page, "Import into CC Switch")).toBeDisabled();
+});
+test("account deletion needs confirmation", async ({ page }) => {
+  await desktop(page);
+  await openPage(page, "Accounts");
+  page.once("dialog", (d) => d.dismiss());
+  await button(page, "Remove").first().click();
+  await expect(page.getByRole("heading", { name: "Research" })).toBeVisible();
+  page.once("dialog", (d) => d.accept());
+  await button(page, "Remove").first().click();
+  await expect(page.getByRole("heading", { name: "Research" })).toHaveCount(0);
+  expect(await calls(page, "remove_account")).toEqual([{ id: "abc123" }]);
+});
+test("import starts only from the OAuth JSON button", async ({ page }) => {
+  await desktop(page);
+  await openPage(page, "Accounts");
+  await button(page, "Import OAuth JSON").click();
+  await expect(page.getByRole("status")).toContainText("Account added");
+  expect(await calls(page, "login")).toEqual([{ method: "import" }]);
+});
+test("model order and account restrictions survive save", async ({ page }) => {
+  await desktop(page);
+  await openPage(page, "Models");
+  await button(page, "Make default").last().click();
+  await page.getByLabel("Research").first().check();
+  await button(page, "Save models").click();
+  await openPage(page, "Dashboard");
+  await openPage(page, "Models");
+  await expect(page.getByLabel("Default model")).toHaveValue("gpt-6.2-astra");
+  await expect(page.getByLabel("Research").first()).toBeChecked();
+});
+test("API test requires a nonempty prompt and explicit confirmation", async ({
+  page,
+}) => {
+  await desktop(page, { running: true });
+  await openPage(page, "API test");
+  await page.getByLabel("Prompt").fill("   ");
+  await expect(button(page, "Send request")).toBeDisabled();
+  await page.getByLabel("Prompt").fill("Sample");
+  page.once("dialog", (d) => d.dismiss());
+  await button(page, "Send request").click();
+  expect(await calls(page, "playground")).toHaveLength(0);
+});
+test("undoing key removal keeps the secret out of the save payload", async ({
+  page,
+}) => {
+  await desktop(page, { key: true });
+  await openPage(page, "Settings");
+  await button(page, "Remove").click();
+  await button(page, "Undo removal").click();
+  await button(page, "Save settings").click();
+  await expect(page.getByRole("status")).toContainText("Settings saved");
+  expect((await calls(page, "save"))[0].key).toBeNull();
+});
+test("dashboard coalesces completions into a single metrics refresh", async ({
+  page,
+}) => {
+  await desktop(page);
+  await expect(page.locator(".stat b").first()).toHaveText("105");
+  const before = (await calls(page, "metrics")).length;
+  await page.evaluate(() => {
+    for (let i = 0; i < 50; i++) (window as any).emit("request-finished");
+  });
+  await expect
+    .poll(async () => (await calls(page, "metrics")).length)
+    .toBe(before + 1);
+});

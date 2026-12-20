@@ -65,6 +65,74 @@ fn late_failure_cannot_rebind() {
     assert_eq!(p.reserve(None, &[], 4).err(), Some(503));
 }
 #[test]
+fn cooldown_honors_multi_day_retry_hints_up_to_one_week() {
+    let p = pool();
+    let lease = p.reserve(None, &[], 4).unwrap();
+    for (hint, expected) in [(172800, 172800), (9999999, 604800)] {
+        lease.cool(hint);
+        assert!((expected - 1..=expected).contains(&p.status()[&lease.id].1));
+    }
+}
+#[test]
+fn cooldown_survives_disable_but_not_reauthorization() {
+    let p = pool();
+    let a = vec!["a".to_owned()];
+    p.reserve(None, &a, 4).unwrap().cool(60);
+    p.replace(vec![account("b", 1)]);
+    p.replace(vec![account("a", 3), account("b", 1)]);
+    assert_eq!(p.reserve(None, &a, 4).err(), Some(429));
+    p.replace(vec![Route {
+        token: "replacement".into(),
+        ..account("a", 3)
+    }]);
+    assert_eq!(p.reserve(None, &a, 4).unwrap().token, "replacement");
+}
+#[test]
+fn late_cooldown_applies_if_the_same_grant_returns() {
+    let p = pool();
+    let lease = p.reserve(None, &["a".into()], 4).unwrap();
+    p.replace(vec![]);
+    lease.cool(60);
+    p.replace(vec![account("a", 3)]);
+    assert_eq!(p.reserve(None, &[], 4).err(), Some(429));
+}
+#[test]
+fn late_failure_cannot_cool_replacement_credentials() {
+    let p = pool();
+    let old = p.reserve(None, &["a".into()], 4).unwrap();
+    p.replace(vec![Route {
+        token: "updated".into(),
+        ..account("a", 3)
+    }]);
+    old.cool(60);
+    assert_eq!(p.reserve(None, &[], 4).unwrap().token, "updated");
+}
+#[test]
+fn disabled_overlapping_grants_keep_the_replacement_cooldown() {
+    for old_first in [true, false] {
+        let p = pool();
+        let old = p.reserve(None, &["a".into()], 4).unwrap();
+        let updated = Route {
+            token: "renewed".into(),
+            ..account("a", 3)
+        };
+        p.replace(vec![updated.clone()]);
+        let new = p.reserve(None, &[], 4).unwrap();
+        p.replace(vec![]);
+        if old_first {
+            old.cool(300);
+        }
+        new.cool(60);
+        if !old_first {
+            old.cool(300);
+        }
+        drop((old, new));
+        p.replace(vec![updated]);
+        assert_eq!(p.reserve(None, &[], 4).err(), Some(429));
+        assert!((1..=60).contains(&p.status()["a"].1));
+    }
+}
+#[test]
 fn model_constraints() {
     let p = pool();
     assert_eq!(p.reserve(None, &["b".into()], 4).unwrap().id, "b");

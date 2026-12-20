@@ -5,7 +5,9 @@ use bridge::{
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     fs,
     io::Write,
     os::windows::{fs::MetadataExt, process::CommandExt},
@@ -18,7 +20,8 @@ pub fn root(exe: &Path, local: &Path, portable: bool) -> PathBuf {
     if portable {
         exe.join("data")
     } else {
-        local.join("Smarter GPT")
+        // NSIS installs into the product name and removes app data by bundle ID.
+        local.join("com.smyqh.smarter-gpt").join("data")
     }
 }
 fn regular(path: &Path) -> Result<()> {
@@ -31,6 +34,25 @@ fn regular(path: &Path) -> Result<()> {
 fn secure(path: &Path) -> Result<()> {
     regular(path)?;
     fs::create_dir_all(path).map_err(|_| IO)?;
+    let marker = path.join(".smarter-gpt");
+    regular(&marker)?;
+    let owned = marker.try_exists().map_err(|_| IO)?;
+    if owned {
+        if fs::read(&marker).map_err(|_| IO)? != b"Smarter GPT data v1" {
+            return Err("unrelated_directory");
+        }
+    } else if fs::read_dir(path).map_err(|_| IO)?.next().is_some() {
+        // A store created before directory markers has all three entries.
+        for name in ["owner.lock", "smarter-gpt.db", "accounts"] {
+            regular(&path.join(name))?;
+        }
+        if !path.join("owner.lock").is_file()
+            || !path.join("smarter-gpt.db").is_file()
+            || !path.join("accounts").is_dir()
+        {
+            return Err("unrelated_directory");
+        }
+    }
     // Only this application's dedicated directory receives a protected ACL.
     let script = r#"$ErrorActionPreference='Stop'
 $acl=New-Object System.Security.AccessControl.DirectorySecurity
@@ -50,6 +72,9 @@ $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($id
     if !status.status.success() {
         return Err("permissions_error");
     }
+    if !owned {
+        atomic(&marker, b"Smarter GPT data v1")?;
+    }
     Ok(())
 }
 pub fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -60,9 +85,21 @@ pub fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     f.persist(path).map_err(|_| IO)?;
     Ok(())
 }
+const MAX_JSON_BYTES: usize = 2 * 1024 * 1024;
+
+pub fn write_grant(path: &Path, grant: &Value) -> Result<()> {
+    let mut bytes = serde_json::to_vec_pretty(grant).map_err(|_| IO)?;
+    if bytes.len() > MAX_JSON_BYTES {
+        bytes = serde_json::to_vec(grant).map_err(|_| IO)?;
+        if bytes.len() > MAX_JSON_BYTES {
+            return Err("invalid_oauth");
+        }
+    }
+    atomic(path, &bytes)
+}
 pub fn read_json(path: &Path) -> Result<Value> {
     regular(path)?;
-    if fs::metadata(path).map_err(|_| IO)?.len() > 2 * 1024 * 1024 {
+    if fs::metadata(path).map_err(|_| IO)?.len() > MAX_JSON_BYTES as u64 {
         return Err("invalid_oauth");
     }
     serde_json::from_slice(&fs::read(path).map_err(|_| IO)?).map_err(|_| "invalid_json")
@@ -80,6 +117,10 @@ pub struct Account {
     pub enabled: bool,
     pub expires: Option<i64>,
     pub invalid: bool,
+    pub duplicate: bool,
+    pub refresh: &'static str,
+    #[serde(skip)]
+    pub refresh_key: Option<String>,
     #[serde(skip)]
     pub auth: Option<Credentials>,
 }
@@ -114,12 +155,21 @@ impl Store {
         }
         db.execute_batch(include_str!("../migrations/001_init.sql"))
             .map_err(|_| IO)?;
+        // An interrupted exchange may have already rotated the refresh token.
+        db.execute(
+            "UPDATE settings SET value='failed' WHERE key LIKE 'refresh:%' AND value='pending'",
+            [],
+        )
+        .map_err(|_| IO)?;
         let store = Self {
             db,
             dir,
             _lock: lock,
         };
-        store.secrets()?;
+        let secrets = store.secrets()?;
+        if !secrets.key.is_empty() {
+            store.require_key()?;
+        }
         // A crash after publishing JSON can precede the SQLite commit. Never
         // schedule such a grant until the user explicitly enables it.
         for entry in fs::read_dir(store.dir.join("accounts")).map_err(|_| IO)? {
@@ -145,24 +195,45 @@ impl Store {
     }
     pub fn secrets(&self) -> Result<Secrets> {
         let path = self.dir.join("secrets.json");
-        if !path.try_exists().map_err(|_| IO)? {
-            return Ok(Secrets::default());
+        let secrets: Secrets = if path.try_exists().map_err(|_| IO)? {
+            serde_json::from_value(read_json(&path)?).map_err(|_| IO)?
+        } else {
+            Secrets::default()
+        };
+        if secrets.key.is_empty() && self.get("key_required")?.is_some() {
+            return Err("missing_key");
         }
-        serde_json::from_value(read_json(&path)?).map_err(|_| IO)
+        Ok(secrets)
+    }
+    fn require_key(&self) -> Result<()> {
+        self.db
+            .execute("DELETE FROM settings WHERE key='unlocked'", [])
+            .map_err(|_| IO)?;
+        self.set("key_required", "yes")
     }
     pub fn save_secrets(&self, s: &Secrets) -> Result<()> {
+        let tx = self.db.unchecked_transaction().map_err(|_| IO)?;
+        if s.key.is_empty() {
+            tx.execute("DELETE FROM settings WHERE key='key_required'", [])
+                .map_err(|_| IO)?;
+        } else {
+            self.require_key()?;
+        }
         atomic(
             &self.dir.join("secrets.json"),
             &serde_json::to_vec_pretty(s).map_err(|_| IO)?,
-        )
+        )?;
+        tx.commit().map_err(|_| IO)
     }
     pub fn get(&self, key: &str) -> Result<Option<String>> {
+        self.setting(key).map_err(|_| IO)
+    }
+    fn setting(&self, key: &str) -> rusqlite::Result<Option<String>> {
         self.db
             .query_row("SELECT value FROM settings WHERE key=?", [key], |row| {
                 row.get(0)
             })
             .optional()
-            .map_err(|_| IO)
     }
     pub fn set(&self, key: &str, value: &str) -> Result<()> {
         self.db
@@ -170,7 +241,7 @@ impl Store {
             .map_err(|_| IO)?;
         Ok(())
     }
-    fn file(&self, id: &str) -> Result<PathBuf> {
+    pub fn file(&self, id: &str) -> Result<PathBuf> {
         let id = Uuid::parse_str(id).map_err(|_| IO)?;
         Ok(self.dir.join("accounts").join(format!("{id}.json")))
     }
@@ -179,39 +250,114 @@ impl Store {
             .db
             .prepare("SELECT id,label,weight,enabled FROM accounts ORDER BY rowid")
             .map_err(|_| IO)?;
+        // A restored or manually copied JSON file can bypass import checks.
+        let mut tokens = HashMap::new();
+        let mut identities = HashMap::new();
+        let mut refresh_counts = HashMap::new();
         let rows = stmt
             .query_map([], |r| {
                 let id: String = r.get(0)?;
-                let auth = self
-                    .file(&id)
-                    .and_then(|p| read_json(&p))
-                    .and_then(|v| credentials(&v))
-                    .ok();
+                let grant = self.file(&id).and_then(|p| read_json(&p)).ok();
+                let auth = grant.as_ref().and_then(|v| credentials(v).ok());
+                let key = grant.as_ref().and_then(grant_key);
+                if let Some(key) = &key {
+                    *refresh_counts.entry(key.clone()).or_insert(0usize) += 1;
+                }
+                let refresh = match (&key, auth.as_ref().and_then(|a| a.refresh_at)) {
+                    (Some(key), Some(_)) => match self.setting(key)?.as_deref() {
+                        None => "auto",
+                        Some("pending") => "pending",
+                        _ => "failed",
+                    },
+                    _ => "manual",
+                };
+                let mut duplicate = false;
+                if let Some(auth) = &auth {
+                    let count = tokens.entry(Sha256::digest(&auth.token)).or_insert(0usize);
+                    *count += 1;
+                    duplicate = *count > 1;
+                    if let Some(identity) = &auth.identity {
+                        *identities.entry(identity.clone()).or_insert(0usize) += 1;
+                    }
+                }
                 Ok(Account {
                     id,
+                    refresh,
+                    refresh_key: key,
                     label: r.get(1)?,
                     weight: r.get(2)?,
                     enabled: r.get(3)?,
                     invalid: auth.is_none(),
+                    duplicate,
                     expires: auth.as_ref().and_then(|a| a.expires),
                     auth,
                 })
             })
             .map_err(|_| IO)?;
-        rows.collect::<rusqlite::Result<_>>().map_err(|_| IO)
+        let mut accounts = rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|_| IO)?;
+        // Even the first copy must not spend a refresh token if saving the
+        // rotated grant would fail the identity check against another file.
+        for account in &mut accounts {
+            if let Some(auth) = &account.auth {
+                if account.refresh == "auto"
+                    && (tokens[&Sha256::digest(&auth.token)] > 1
+                        || account
+                            .refresh_key
+                            .as_ref()
+                            .is_some_and(|key| refresh_counts[key] > 1)
+                        || auth.identity.as_ref().is_some_and(|id| identities[id] > 1))
+                {
+                    account.refresh = "conflict";
+                }
+            }
+        }
+        Ok(accounts)
     }
     pub fn duplicate(&self, v: &Value) -> Result<Option<String>> {
+        self.check_grant(v, None)
+    }
+    fn check_grant(&self, v: &Value, renewing: Option<&Value>) -> Result<Option<String>> {
         let c = credentials(v)?;
-        if c.expires
-            .is_some_and(|x| x <= chrono::Utc::now().timestamp())
+        let key = grant_key(v);
+        if let Some(key) = &key {
+            // Only the exchange that claimed this token may keep it.
+            if renewing.is_none_or(|old| old["refresh_token"] != v["refresh_token"])
+                && self.get(key)?.is_some()
+            {
+                return Err("refresh_failed");
+            }
+        }
+        if c.refresh_at.is_none()
+            && c.expires
+                .is_some_and(|x| x <= chrono::Utc::now().timestamp())
         {
             return Err("expired");
         }
-        Ok(self
-            .accounts()?
-            .into_iter()
-            .find(|a| a.auth.as_ref().is_some_and(|x| x.identity == c.identity))
-            .map(|a| a.id))
+        let mut id = None;
+        for account in self.accounts()? {
+            let same_refresh = key.is_some() && account.refresh_key == key;
+            let Some(auth) = account.auth else {
+                if same_refresh {
+                    return Err("duplicate");
+                }
+                continue;
+            };
+            if same_refresh
+                && c.identity.is_some()
+                && auth.identity.is_some()
+                && auth.identity != c.identity
+            {
+                return Err("duplicate");
+            }
+            // An account match and a token match must never select different rows.
+            let same_account = c.identity.is_some() && auth.identity == c.identity;
+            if (same_refresh || same_account || auth.token == c.token)
+                && id.replace(account.id).is_some()
+            {
+                return Err("duplicate");
+            }
+        }
+        Ok(id)
     }
     pub fn add(&mut self, v: Value, replace: Option<&str>) -> Result<String> {
         let old = self.duplicate(&v)?;
@@ -228,9 +374,22 @@ impl Store {
             )
             .map_err(|_| IO)?;
         }
-        atomic(&path, &serde_json::to_vec_pretty(&v).map_err(|_| IO)?)?;
+        write_grant(&path, &v)?;
         tx.commit().map_err(|_| IO)?;
         Ok(id)
+    }
+    pub fn save_refresh(&self, id: &str, previous: &Value, next: &Value) -> Result<()> {
+        let path = self.file(id)?;
+        if read_json(&path)? != *previous {
+            return Err("stale");
+        }
+        if self
+            .check_grant(next, Some(previous))?
+            .is_some_and(|other| other != id)
+        {
+            return Err("duplicate");
+        }
+        write_grant(&path, next)
     }
     pub fn edit(&self, id: &str, label: &str, enabled: bool, weight: i32) -> Result<()> {
         if label.trim().is_empty() || label.len() > 120 || !(1..=100).contains(&weight) {
@@ -264,4 +423,17 @@ impl Store {
         }
         tx.commit().map_err(|_| IO)
     }
+}
+
+fn grant_key(grant: &Value) -> Option<String> {
+    grant["refresh_token"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(|_| refresh_key(grant))
+}
+pub fn refresh_key(grant: &Value) -> String {
+    format!(
+        "refresh:{:x}",
+        Sha256::digest(grant["refresh_token"].to_string())
+    )
 }

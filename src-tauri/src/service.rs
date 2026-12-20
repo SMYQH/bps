@@ -13,6 +13,7 @@ use std::{
 };
 use tauri_plugin_autostart::ManagerExt;
 use tokio_util::sync::CancellationToken;
+mod refresh;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -98,31 +99,12 @@ impl Store {
             .map_err(|_| IO)?;
         Ok(())
     }
-    pub fn metrics(&self) -> Result<Vec<Summary>> {
-        let mut stmt=self.db.prepare("SELECT id,at,account,model,outcome,ms,first_ms,input,output,test FROM requests ORDER BY at DESC").map_err(|_|IO)?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok(Summary {
-                    id: r.get(0)?,
-                    at: r.get(1)?,
-                    account: r.get(2)?,
-                    model: r.get(3)?,
-                    outcome: r.get(4)?,
-                    ms: r.get(5)?,
-                    first_ms: r.get(6)?,
-                    input: r.get(7)?,
-                    output: r.get(8)?,
-                    test: r.get(9)?,
-                })
-            })
-            .map_err(|_| IO)?;
-        rows.collect::<rusqlite::Result<_>>().map_err(|_| IO)
-    }
 }
 pub struct Server {
     stop: CancellationToken,
     cancel: CancellationToken,
     task: tauri::async_runtime::JoinHandle<std::io::Result<()>>,
+    renewal: Option<tauri::async_runtime::JoinHandle<()>>,
 }
 #[derive(Default)]
 pub struct Service {
@@ -160,23 +142,18 @@ impl Desktop {
         Ok(d)
     }
     pub fn reload(&self) -> Result<()> {
-        let rows = self.store.lock().unwrap().accounts()?;
-        self.pool.replace(
-            rows.into_iter()
-                .filter(|a| a.enabled)
-                .filter_map(|a| {
-                    Some(Route {
-                        id: a.id,
-                        weight: a.weight,
-                        expires: a.expires,
-                        token: a.auth?.token,
-                    })
-                })
-                .collect(),
-        );
+        self.reload_with(|routes| self.pool.replace(routes))
+    }
+    fn reload_with(&self, publish: impl FnOnce(Vec<Route>)) -> Result<()> {
+        // Serialize the snapshot and publication so an older reload cannot restore a removed grant.
+        let store = self.store.lock().unwrap();
+        publish(store.routes()?);
         Ok(())
     }
     pub async fn start(&self, app: tauri::AppHandle, consent: bool) -> Result<()> {
+        self.start_with(consent, Some(app)).await
+    }
+    async fn start_with(&self, consent: bool, app: Option<tauri::AppHandle>) -> Result<()> {
         let mut service = self.service.lock().await;
         if service.running() {
             return Ok(());
@@ -192,13 +169,15 @@ impl Desktop {
             }
             (store.config()?, secrets)
         };
+        self.reload()?;
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", cfg.port))
             .await
             .map_err(|_| "port_busy")?;
         let cancel = CancellationToken::new();
         let stop = CancellationToken::new();
         let signal = stop.clone();
-        let store = self.store.clone();
+        let logs = self.store.clone();
+        let events = app.clone();
         let b = Bridge {
             client: bridge::client(&secrets.proxy)?,
             key: secrets.key,
@@ -208,19 +187,46 @@ impl Desktop {
             models: cfg.models,
             cancel: cancel.clone(),
             test_id: self.test_id.clone(),
-            report: Arc::new(move |s| {
-                if store.lock().unwrap().record(&s).is_err() {
-                    let _ = app.emit_to("main", "notice", "storage_error");
+            report: Arc::new(move |row| {
+                let saved = logs.lock().unwrap().record(&row);
+                if let Some(app) = &events {
+                    if let Err(error) = saved {
+                        let _ = app.emit_to("main", "notice", error);
+                    }
+                    let _ = app.emit_to("main", "request-finished", ());
                 }
-                let _ = app.emit_to("main", "request-finished", ());
             }),
         };
+        // Headless tests control exchanges explicitly so temporary stores never consume a live RT.
+        let renewal = app.map(|app| {
+            let store = self.store.clone();
+            let pool = self.pool.clone();
+            let client = b.client.clone();
+            let stop = stop.clone();
+            tauri::async_runtime::spawn(async move {
+                refresh::run(
+                    store,
+                    pool,
+                    stop,
+                    async move |v| bridge::auth::refresh(&client, v).await,
+                    move |error| {
+                        let _ = app.emit_to("main", "notice", error);
+                    },
+                )
+                .await
+            })
+        });
         let task = tauri::async_runtime::spawn(async move {
             axum::serve(listener, b.router())
                 .with_graceful_shutdown(signal.cancelled_owned())
                 .await
         });
-        service.server = Some(Server { stop, cancel, task });
+        service.server = Some(Server {
+            stop,
+            cancel,
+            task,
+            renewal,
+        });
         Ok(())
     }
     pub async fn stop(&self, force: bool) -> Result<()> {
@@ -231,8 +237,24 @@ impl Desktop {
                 server.cancel.cancel();
             }
             let mut task = server.task;
-            tokio::select! {_= &mut task=>(),_=tokio::time::sleep(Duration::from_secs(3)),if force=>task.abort()}
+            let grace = if force || self.pool.active() == 0 {
+                3
+            } else {
+                180
+            };
+            if tokio::time::timeout(Duration::from_secs(grace), &mut task)
+                .await
+                .is_err()
+            {
+                server.cancel.cancel();
+                task.abort();
+                let _ = task.await;
+            }
             server.cancel.cancel();
+            // Let an in-flight exchange persist its rotated token before exit.
+            if let Some(renewal) = server.renewal {
+                let _ = renewal.await;
+            }
         }
         Ok(())
     }
@@ -244,7 +266,7 @@ pub async fn get_status(app: tauri::AppHandle, d: State<'_, Desktop>) -> Result<
     let store = d.store.lock().unwrap();
     let secrets = store.secrets()?;
     Ok(
-        json!({"running":running,"active":d.pool.active(),"status":d.pool.status(),"config":store.config()?,"accounts":store.accounts()?,"portable":d.portable,"key":!secrets.key.is_empty(),"proxy":!secrets.proxy.is_empty(),"autostart":app.autolaunch().is_enabled().unwrap_or(false),"cc":integrations::detected(),"mode":store.get("mode")?.unwrap_or_else(||"direct".into()),"sent":store.get("sent")?,"backup":store.get("backup")?.is_some(),"version":app.package_info().version.to_string(),"dir":store.dir}),
+        json!({"running":running,"active":d.pool.active(),"status":d.pool.status(),"config":store.config()?,"accounts":store.accounts()?,"portable":d.portable,"key":!secrets.key.is_empty(),"proxy":!secrets.proxy.is_empty(),"autostart":app.autolaunch().is_enabled().unwrap_or(false),"cc":integrations::detected(),"mode":store.get("mode")?.unwrap_or_else(||"direct".into()),"sent":store.get("sent")?,"backup":integrations::has_backup(&store)?,"version":app.package_info().version.to_string(),"dir":store.dir}),
     )
 }
 #[tauri::command]
@@ -296,12 +318,6 @@ pub async fn save(
     }
     store.save_secrets(&secrets)?;
     store.set("config", &serde_json::to_string(&config).map_err(|_| IO)?)
-}
-#[tauri::command]
-pub fn metrics(d: State<Desktop>) -> Result<Vec<Summary>> {
-    let store = d.store.lock().unwrap();
-    store.prune()?;
-    store.metrics()
 }
 #[tauri::command]
 pub fn clear_logs(d: State<Desktop>) -> Result<()> {
@@ -377,4 +393,73 @@ pub async fn playground(
     let result = tokio::select! {_=token.cancelled()=>Ok(()),r=run=>r};
     *d.testing.lock().unwrap() = None;
     result
+}
+
+#[cfg(test)]
+mod live_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn account_edits_cannot_overtake_route_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().into()).unwrap();
+        let id = store.add(json!({"access_token":"active"}), None).unwrap();
+        let d = Desktop::new(store, true).unwrap();
+        d.reload_with(|routes| {
+            assert!(matches!(
+                d.store.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            d.pool.replace(routes);
+        })
+        .unwrap();
+        d.store.lock().unwrap().remove(&id).unwrap();
+        d.reload().unwrap();
+        assert!(d.pool.status().is_empty());
+    }
+    #[tokio::test]
+    async fn starting_after_oauth_deletion_excludes_the_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().into()).unwrap();
+        let id = store.add(json!({"access_token":"old"}), None).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let cfg = Config {
+            port: listener.local_addr().unwrap().port(),
+            ..Config::default()
+        };
+        store
+            .set("config", &serde_json::to_string(&cfg).unwrap())
+            .unwrap();
+        let d = Desktop::new(store, true).unwrap();
+        std::fs::remove_file(dir.path().join("accounts").join(format!("{id}.json"))).unwrap();
+        drop(listener);
+        d.start_with(true, None).await.unwrap();
+        let available = d.pool.status();
+        d.stop(true).await.unwrap();
+        assert!(available.is_empty());
+    }
+    #[tokio::test]
+    async fn stalled_shutdown_without_leases_is_bounded() {
+        use tokio::time::{timeout, Duration};
+        let dir = tempfile::tempdir().unwrap();
+        let d = Desktop::new(storage::Store::open(dir.path().into()).unwrap(), true).unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let signal = cancel.clone();
+        d.service.lock().await.server = Some(Server {
+            stop: Default::default(),
+            cancel,
+            renewal: None,
+            task: tauri::async_runtime::spawn(async move {
+                signal.cancelled().await;
+                Ok(())
+            }),
+        });
+        timeout(Duration::from_secs(5), d.stop(false))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!d.service.lock().await.running());
+    }
 }

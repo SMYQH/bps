@@ -1,13 +1,212 @@
 use super::storage::*;
 use serde_json::json;
 use tempfile::tempdir;
+
+#[test]
+fn expired_import_requires_a_refreshable_bps_grant() {
+    let dir = tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    let mut grant = json!({"access_token":"expired","expires_at":1,"refresh_token":"private-rt"});
+    assert_eq!(store.add(grant.clone(), None), Err("expired"));
+    grant["client_id"] = json!("app_fnr0pYvVwwFDocDumLG3H2Bp");
+    store.add(grant, None).unwrap();
+    let public = serde_json::to_string(&store.accounts().unwrap()).unwrap();
+    assert!(!public.contains("private-rt"));
+    assert!(!public.contains("expired"));
+    let desktop = super::Desktop::new(store, true).unwrap();
+    assert_eq!(desktop.pool.reserve(None, &[], 1).err(), Some(503));
+}
+#[test]
+fn credential_writes_respect_the_reader_size_limit() {
+    let dir = tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    let mut grant = json!({"access_token":"old","padding":""});
+    let limit = 2 * 1024 * 1024;
+    grant["padding"] = json!("x".repeat(limit - grant.to_string().len()));
+    assert_eq!(grant.to_string().len(), limit);
+    let id = store.add(grant.clone(), None).unwrap();
+    let file = store.file(&id).unwrap();
+    assert!(read_json(&file).unwrap() == grant);
+    let mut next = grant.clone();
+    next["access_token"] = json!("longer");
+    assert_eq!(store.save_refresh(&id, &grant, &next), Err("invalid_oauth"));
+    assert!(read_json(&file).unwrap() == grant);
+}
+
+#[test]
+fn stale_import_cannot_replace_a_renewed_account() {
+    let dir = tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    let old = json!({"access_token":"old","expires_at":1,"refresh_token":"used",
+        "client_id":"app_fnr0pYvVwwFDocDumLG3H2Bp","account_id":"one"});
+    let current = json!({"access_token":"current","account_id":"one"});
+    let id = store.add(current.clone(), None).unwrap();
+    assert_eq!(store.duplicate(&old).unwrap(), Some(id.clone()));
+    for state in ["pending", "rotated", "failed"] {
+        store.set(&refresh_key(&old), state).unwrap();
+        assert_eq!(store.duplicate(&old), Err("refresh_failed"));
+        assert_eq!(store.add(old.clone(), Some(&id)), Err("refresh_failed"));
+        assert_eq!(read_json(&store.file(&id).unwrap()).unwrap(), current);
+    }
+}
+
+#[test]
+fn first_installed_start_keeps_state_outside_the_nsis_program_folder() {
+    let local = tempdir().unwrap();
+    let config: serde_json::Value =
+        serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+    let program = local.path().join(config["productName"].as_str().unwrap());
+    std::fs::create_dir(&program).unwrap();
+    for name in ["smarter-gpt.exe", "uninstall.exe"] {
+        std::fs::write(program.join(name), b"installed").unwrap();
+    }
+    let data = root(&program, local.path(), false);
+    let store = Store::open(data.clone()).unwrap();
+    let desktop = super::Desktop::new(store, false).unwrap();
+    assert_eq!(std::fs::read_dir(&program).unwrap().count(), 2);
+    assert!(data.starts_with(local.path().join(config["identifier"].as_str().unwrap())));
+    assert!(data.join("smarter-gpt.db").is_file());
+    drop(desktop);
+    Store::open(data).unwrap();
+}
+
+#[test]
+fn different_labels_for_the_same_token_cannot_create_another_route() {
+    let dir = tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    let id = store
+        .add(json!({"access_token":"opaque","account_id":"one"}), None)
+        .unwrap();
+    let alias = json!({"access_token":"opaque","account_id":"two"});
+    assert_eq!(store.duplicate(&alias).unwrap().as_ref(), Some(&id));
+    assert_eq!(store.add(alias.clone(), None), Err("duplicate"));
+    store.add(alias, Some(&id)).unwrap();
+    assert_eq!(store.accounts().unwrap().len(), 1);
+}
+
+#[test]
+fn copied_oauth_files_do_not_multiply_capacity_after_restart() {
+    let dir = tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    let first = store.add(json!({"access_token":"first"}), None).unwrap();
+    let second = store.add(json!({"access_token":"second"}), None).unwrap();
+    let accounts = dir.path().join("accounts");
+    std::fs::copy(
+        accounts.join(format!("{first}.json")),
+        accounts.join(format!("{second}.json")),
+    )
+    .unwrap();
+    drop(store);
+    let desktop = super::Desktop::new(Store::open(dir.path().into()).unwrap(), true).unwrap();
+    let lease = desktop.pool.reserve(None, &[], 1).unwrap();
+    assert_eq!(lease.id, first);
+    assert_eq!(desktop.pool.reserve(None, &[], 1).err(), Some(429));
+    let rows = desktop.store.lock().unwrap().accounts().unwrap();
+    assert_eq!(serde_json::to_value(&rows[1]).unwrap()["duplicate"], true);
+    assert!(accounts.join(format!("{second}.json")).exists());
+}
+
+#[test]
+fn conflicting_token_and_account_matches_never_overwrite_either() {
+    let dir = tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    let first = store
+        .add(json!({"access_token":"first","account_id":"a"}), None)
+        .unwrap();
+    store
+        .add(json!({"access_token":"second","account_id":"b"}), None)
+        .unwrap();
+    let conflict = json!({"access_token":"second","account_id":"a"});
+    assert_eq!(store.add(conflict, Some(&first)), Err("duplicate"));
+    assert_eq!(
+        store.accounts().unwrap()[0].auth.as_ref().unwrap().token,
+        "first"
+    );
+}
+
+#[test]
+fn unrelated_portable_directory_remains_untouched() {
+    let dir = tempdir().unwrap();
+    let data = root(dir.path(), dir.path(), true);
+    std::fs::create_dir(&data).unwrap();
+    std::fs::write(data.join("other.txt"), "unrelated").unwrap();
+    assert!(Store::open(data.clone()).is_err());
+    assert_eq!(std::fs::read_dir(data).unwrap().count(), 1);
+}
+
+#[test]
+fn lost_local_key_cannot_reuse_open_consent() {
+    let dir = tempdir().unwrap();
+    let s = Store::open(dir.path().into()).unwrap();
+    s.set("unlocked", "yes").unwrap();
+    s.save_secrets(&Secrets {
+        key: "test".into(),
+        proxy: String::new(),
+    })
+    .unwrap();
+    std::fs::remove_file(dir.path().join("secrets.json")).unwrap();
+    assert!(s.secrets().is_err());
+    drop(s);
+    assert!(Store::open(dir.path().into()).is_err());
+}
+
+#[test]
+fn locked_key_write_keeps_previous_authentication_mode() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempdir().unwrap();
+    let s = Store::open(dir.path().into()).unwrap();
+    let path = dir.path().join("secrets.json");
+    s.save_secrets(&Secrets {
+        key: "required".into(),
+        proxy: String::new(),
+    })
+    .unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&path)
+        .unwrap();
+    assert!(s.save_secrets(&Secrets::default()).is_err());
+    drop(lock);
+    assert_eq!(s.secrets().unwrap().key, "required");
+    std::fs::write(path, r#"{"key":"","proxy":""}"#).unwrap();
+    assert!(s.secrets().is_err());
+}
+
+#[test]
+fn existing_store_adopts_marker_and_key_requirement() {
+    let dir = tempdir().unwrap();
+    drop(Store::open(dir.path().into()).unwrap());
+    std::fs::remove_file(dir.path().join(".smarter-gpt")).unwrap();
+    let path = dir.path().join("secrets.json");
+    std::fs::write(&path, r#"{"key":"required","proxy":""}"#).unwrap();
+    let store = Store::open(dir.path().into()).unwrap();
+    assert_eq!(store.secrets().unwrap().key, "required");
+    std::fs::remove_file(path).unwrap();
+    assert!(store.secrets().is_err());
+}
+
+#[test]
+fn disabling_local_key_requires_fresh_consent() {
+    let dir = tempdir().unwrap();
+    let s = Store::open(dir.path().into()).unwrap();
+    s.set("unlocked", "yes").unwrap();
+    s.save_secrets(&Secrets {
+        key: "test".into(),
+        proxy: String::new(),
+    })
+    .unwrap();
+    s.save_secrets(&Secrets::default()).unwrap();
+    assert!(s.secrets().unwrap().key.is_empty());
+    assert!(s.get("unlocked").unwrap().is_none());
+}
 #[test]
 fn portable_never_falls_back() {
     let dir = tempdir().unwrap();
     let path = dir.path();
     std::fs::write(path.join("data"), "blocked").unwrap();
     assert!(Store::open(root(path, path, true)).is_err());
-    assert!(!path.join("Smarter GPT").exists());
+    assert!(!root(path, path, false).exists());
 }
 #[test]
 fn failed_write_preserves_file() {
@@ -46,7 +245,7 @@ fn interrupted_import_recovers_disabled_without_touching_bad_data() {
     let dir = tempdir().unwrap();
     let path = dir.path();
     let id = uuid::Uuid::new_v4();
-    std::fs::create_dir(path.join("accounts")).unwrap();
+    drop(Store::open(path.into()).unwrap());
     let file = path.join("accounts").join(format!("{id}.json"));
     std::fs::write(&file, r#"{"access_token":"synthetic"}"#).unwrap();
     let s = Store::open(path.to_owned()).unwrap();

@@ -4,16 +4,25 @@ $PSNativeCommandUseErrorActionPreference = $true
 Set-Location (Join-Path $PSScriptRoot '..')
 if (![Environment]::Is64BitOperatingSystem -or $env:OS -ne 'Windows_NT') { throw "Windows x64 required" }
 $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+$releaseTag = $env:GITHUB_REF_NAME
+if ($env:GITHUB_REF_TYPE -eq 'tag') {
+    if ($releaseTag -notmatch '^v(?<version>\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$') {
+        throw "Invalid release tag: $releaseTag"
+    }
+    $version = $Matches.version
+}
 $signed = !!$env:TAURI_SIGNING_PRIVATE_KEY
 if ($signed -ne (!!$env:SMARTER_GPT_UPDATE_PUBKEY)) { throw 'Supply both signing keys or neither.' }
 if ($TestSigning -and !$signed) { throw 'Missing test signing keys.' }
 if (!$SkipBuild) {
-    if ($signed) {
-        $override = @{
-            bundle = @{ createUpdaterArtifacts = $true }
-            plugins = @{ updater = @{ pubkey = $env:SMARTER_GPT_UPDATE_PUBKEY } }
-        } | ConvertTo-Json -Depth 4 -Compress
-        $configPath = Join-Path $PWD 'target/signing-config.json'
+    if ($signed -or $env:GITHUB_REF_TYPE -eq 'tag') {
+        $override = @{ version = $version }
+        if ($signed) {
+            $override.bundle = @{ createUpdaterArtifacts = $true }
+            $override.plugins = @{ updater = @{ pubkey = $env:SMARTER_GPT_UPDATE_PUBKEY } }
+        }
+        $override = $override | ConvertTo-Json -Depth 4 -Compress
+        $configPath = Join-Path $PWD 'target/release-config.json'
         New-Item -ItemType Directory -Force -Path target | Out-Null
         Set-Content -LiteralPath $configPath -Value $override -Encoding utf8
         pnpm tauri build --config $configPath

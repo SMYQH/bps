@@ -94,10 +94,23 @@ export const errors: Record<string, [string, string]> = {
     "Request failed. Check accounts and request logs.",
     "请求失败，请检查账号和请求日志。",
   ],
-  unsigned: [
-    "This build has no update signing key.",
-    "此版本未配置更新签名公钥。",
+  portable_update: [
+    "Download the portable ZIP to update.",
+    "请下载便携版 ZIP 更新。",
   ],
+  update_asset: [
+    "The release has no usable installer.",
+    "此版本没有可用的安装包。",
+  ],
+  update_checksum: [
+    "The installer size or SHA-256 does not match, or GitHub did not provide a valid SHA-256.",
+    "安装包大小或 SHA-256 不匹配，或 GitHub 未提供有效的 SHA-256。",
+  ],
+  update_download: [
+    "Could not download or save the installer.",
+    "无法下载或保存安装包。",
+  ],
+  update_install: ["Could not start the installer.", "无法启动安装程序。"],
   signature: [
     "Update download or verification failed.",
     "更新下载或签名验证失败。",

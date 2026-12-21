@@ -69,9 +69,10 @@ fn cc_switch_owns_selection() {
     assert!(u.contains("apiKey=local-placeholder"));
 }
 #[test]
-fn portable_download_only() {
-    assert!(!updater::can_install(true, Some("key")));
-    assert!(!updater::can_install(false, None));
+fn signed_updates_require_an_installed_build_with_a_key() {
+    assert!(!updater::uses_signed_updates(true, Some("key")));
+    assert!(!updater::uses_signed_updates(false, None));
+    assert!(updater::uses_signed_updates(false, Some("key")));
 }
 
 #[test]

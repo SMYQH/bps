@@ -483,7 +483,7 @@ test("installed update requires confirmation and waits for active requests", asy
   });
   await button(page, "Install update").click();
   await expect(page.getByRole("alertdialog")).toHaveAccessibleName(
-    "Install signed update?",
+    "Install update?",
   );
   expect(await calls(page, "finish")).toHaveLength(0);
   await button(page, "Wait and continue").click();

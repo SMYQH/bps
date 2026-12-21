@@ -134,7 +134,7 @@ function App() {
     } else dialog.close();
   }, [pending, working, !!s]);
   async function action(name: string, force?: boolean) {
-    if (!name) return;
+    if (!name || (name === "update" && !update)) return;
     if (
       force === undefined &&
       ((s?.active && name !== "start") || name === "update")
@@ -286,8 +286,8 @@ function App() {
                           "便携版提示下载更新。",
                         )
                       : t(
-                          "Installed builds require signed updates.",
-                          "安装版需要签名更新。",
+                          "Installed builds verify downloads before running the installer.",
+                          "安装版在启动安装程序前校验下载文件。",
                         )}
                   </p>
                 </div>
@@ -329,7 +329,7 @@ function App() {
               : pending === "consent"
                 ? t("Start without an API key?", "免密启动代理？")
                 : pending === "update"
-                  ? t("Install signed update?", "安装签名更新？")
+                  ? t("Install update?", "安装更新？")
                   : pending === "quit"
                     ? t("Exit Smarter GPT?", "退出 Smarter GPT？")
                     : t("Stop proxy?", "停止代理？")}

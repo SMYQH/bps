@@ -1,5 +1,19 @@
 import { test, expect } from "vitest";
-import { total, buckets, cacheRate } from "./metrics";
+import { total, buckets, cacheRate, uncached, costUSD } from "./metrics";
+test("uncached input requires a reported cache count", () => {
+  expect(uncached(11, 8)).toBe(3);
+  expect(uncached(11, 0)).toBe(11);
+  expect(uncached(11, 11)).toBe(0);
+  expect(uncached(11, null)).toBeNull();
+  expect(uncached(null, 0)).toBeNull();
+  expect(uncached(10, 11)).toBeNull();
+});
+test("USD distinguishes small, zero, partial and unknown estimates", () => {
+  expect(costUSD(1, 1, 1)).toBe("$0.00000001");
+  expect(costUSD(0, 1, 1)).toBe("$0.00");
+  expect(costUSD(123456000000, 1, 2)).toBe("$1,234.56*");
+  expect(costUSD(null, 0, 1)).toBe("—");
+});
 test("cache rate distinguishes missing counts, zero inputs and misses", () => {
   expect(cacheRate(null, 100)).toBe("—");
   expect(cacheRate(0, 0)).toBe("—");

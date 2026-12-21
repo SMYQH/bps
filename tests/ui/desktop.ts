@@ -59,7 +59,7 @@ export async function desktop(page: Page, options: Scenario = {}) {
       sent: null,
       backup: true,
       portable: true,
-      version: "0.1.6",
+      version: "0.1.7",
       dir: "C:/Users/Developer/Documents/Smarter GPT/data",
       autostart: false,
       status: { abc123: [0, 0, false] },
@@ -70,6 +70,7 @@ export async function desktop(page: Page, options: Scenario = {}) {
         models: [
           { id: model, effort: "medium", accounts: [] },
           { id: "gpt-6.2-astra", effort: "high", accounts: [] },
+          { id: "gpt-6-luna", effort: "medium", accounts: [] },
         ],
       },
       accounts: empty
@@ -191,7 +192,9 @@ export async function desktop(page: Page, options: Scenario = {}) {
                         1155,
                         336,
                         21,
-                        525,
+                        398100,
+                        84,
+                        400,
                         1050,
                       ],
                     ]
@@ -230,6 +233,8 @@ export async function desktop(page: Page, options: Scenario = {}) {
               return;
             case "cancel_login":
               finishLogin?.(null);
+              return;
+            case "export_account":
               return;
             case "edit_account":
               Object.assign(

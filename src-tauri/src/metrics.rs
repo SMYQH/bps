@@ -22,6 +22,8 @@ type UsageGroup = (
     Option<i64>,
     Option<i64>,
     i64,
+    Option<i64>, // Estimated cost in millionths of a cent
+    i64,         // Requests with a known cost
     Option<i64>,
     Option<i64>,
 );
@@ -66,13 +68,27 @@ impl Store {
             _ => return Err("invalid_settings"),
         };
         if !group.is_empty() {
+            // Standard text rates in cents per million tokens (input, cached, output).
+            // Apply the long-context rates per request before combining models or days.
             let mut stmt = self
                 .db
                 .prepare(&format!(
-                    "SELECT {group}, count(*), sum(r.input), sum(r.output),
-                sum(r.input IS NULL OR r.output IS NULL), sum(r.cached_input),
-                sum(CASE WHEN r.cached_input IS NOT NULL THEN r.input END)
-                {filter} GROUP BY 1 ORDER BY max(r.at) DESC"
+                    "WITH rates(model, fresh, hit, generated) AS (VALUES
+                        ('gpt-6.2-sol', 200, 10, 1000),
+                        ('gpt-6.2-astra', 800, 40, 4000),
+                        ('gpt-6-luna', 10, 1, 50)
+                    ), priced AS (
+                        SELECT r.*, CASE WHEN r.cached_input BETWEEN 0 AND r.input AND r.output >= 0 THEN
+                            ((r.input - r.cached_input) * fresh + r.cached_input * hit)
+                                * CASE WHEN r.input > 272000 THEN 2 ELSE 1 END
+                            + r.output * CASE WHEN r.input > 272000 THEN generated * 3 / 2 ELSE generated END
+                        END AS cost
+                        FROM (SELECT r.* {filter}) r LEFT JOIN rates USING(model)
+                    )
+                    SELECT {group}, count(*), sum(r.input), sum(r.output),
+                        sum(r.input IS NULL OR r.output IS NULL), sum(r.cost), count(r.cost),
+                        sum(r.cached_input), sum(CASE WHEN r.cached_input IS NOT NULL THEN r.input END)
+                    FROM priced r GROUP BY 1 ORDER BY max(r.at) DESC"
                 ))
                 .map_err(|_| IO)?;
             result.groups = stmt
@@ -85,6 +101,8 @@ impl Store {
                         r.get(4)?,
                         r.get(5)?,
                         r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
                     ))
                 })
                 .map_err(|_| IO)?
@@ -205,10 +223,68 @@ mod tests {
             };
             let groups = s.metrics(&q).unwrap().groups;
             assert_eq!(groups[0].2, Some(1000));
-            assert_eq!(groups[0].5, Some(75));
-            assert_eq!(groups[0].6, Some(100));
+            assert_eq!(groups[0].7, Some(75));
+            assert_eq!(groups[0].8, Some(100));
+            assert_eq!(groups[0].5, None);
         }
     }
+    #[test]
+    fn estimates_apply_model_and_context_rates_before_grouping() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path().into()).unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        for (i, (model, input, cached, output)) in [
+            ("gpt-6.2-sol", 272000, Some(271999), Some(1)),
+            ("gpt-6.2-astra", 272001, Some(272000), Some(1)),
+            ("gpt-6-luna", 101, Some(100), Some(2)),
+            ("gpt-6-luna", 272001, Some(0), Some(2)),
+            ("unknown", 50, Some(0), Some(0)),
+            ("gpt-6-luna", 50, None, Some(0)),
+            ("gpt-6-luna", 50, Some(0), None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            s.record(&Summary {
+                id: i.to_string(),
+                at: now,
+                account: "a".into(),
+                model: model.into(),
+                input: Some(input),
+                cached_input: cached,
+                output,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        let sol = 200 + 271999 * 10 + 1000;
+        let astra = 1600 + 272000 * 80 + 6000;
+        let luna = 10 + 100 + 100 + 272001 * 20 + 150;
+        for view in ["account", "day"] {
+            let groups = s
+                .metrics(&Query {
+                    view: view.into(),
+                    ..Default::default()
+                })
+                .unwrap()
+                .groups;
+            assert_eq!(groups.len(), 1);
+            assert_eq!(groups[0].5, Some(sol + astra + luna));
+            assert_eq!(groups[0].6, 4);
+        }
+        let groups = s
+            .metrics(&Query {
+                view: "model".into(),
+                search: "luna".into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .groups;
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].5, Some(luna));
+        assert_eq!(groups[0].6, 2);
+    }
+
     #[test]
     fn later_completions_do_not_shift_pages() {
         let dir = tempfile::tempdir().unwrap();
@@ -267,7 +343,7 @@ mod tests {
         };
         assert_eq!(
             s.metrics(&q).unwrap().groups,
-            vec![(id.clone(), 1, None, Some(0), 1, None, None)]
+            vec![(id.clone(), 1, None, Some(0), 1, None, 0, None, None)]
         );
         q.search = "Team%50".into();
         assert!(s.metrics(&q).unwrap().groups.is_empty());
@@ -306,7 +382,17 @@ mod tests {
         query.view = "model".into();
         assert_eq!(
             s.metrics(&query).unwrap().groups,
-            vec![("Demo".into(), 105, Some(420), None, 105, None, None)]
+            vec![(
+                "Demo".into(),
+                105,
+                Some(420),
+                None,
+                105,
+                None,
+                0,
+                None,
+                None
+            )]
         );
         query.search = "missing".into();
         assert!(s.metrics(&query).unwrap().groups.is_empty());

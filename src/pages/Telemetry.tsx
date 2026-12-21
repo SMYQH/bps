@@ -14,7 +14,14 @@ import {
   Waypoints,
 } from "lucide-react";
 import { available, base, type PageProps, type Row } from "../types";
-import { total, buckets, cacheRate, type Minute } from "../metrics";
+import {
+  total,
+  buckets,
+  cacheRate,
+  uncached,
+  costUSD,
+  type Minute,
+} from "../metrics";
 const fmt = (v: number | null) => (v == null ? "—" : v.toLocaleString());
 const time = (v: number) =>
   new Date(v).toLocaleTimeString([], {
@@ -31,6 +38,8 @@ type Group = [
   input: number | null,
   output: number | null,
   missing: number,
+  microcents: number | null,
+  priced: number,
   cached: number | null,
   inputWithCacheData: number | null,
 ];
@@ -387,7 +396,7 @@ function Table({
               t("First delta", "首个增量"),
               t("Duration", "耗时"),
               t("In / Out", "输入 / 输出"),
-              t("Cached input / Hit rate", "缓存输入 / 命中率"),
+              t("Uncached input / Hit rate", "未缓存输入 / 命中率"),
             ].map((v) => (
               <th key={v}>{v}</th>
             ))}
@@ -424,7 +433,8 @@ function Table({
                 {fmt(r.input)} / {fmt(r.output)}
               </td>
               <td>
-                {fmt(r.cached_input)} / {cacheRate(r.cached_input, r.input)}
+                {fmt(uncached(r.input, r.cached_input))} /{" "}
+                {cacheRate(r.cached_input, r.input)}
               </td>
             </tr>
           ))}
@@ -465,7 +475,9 @@ export function History(props: PageProps & { usage: boolean }) {
     total(groups.map((g) => g[3])),
     groups.reduce((n, g) => n + g[4], 0),
     total(groups.map((g) => g[5])),
-    total(groups.map((g) => g[6])),
+    groups.reduce((n, g) => n + g[6], 0),
+    total(groups.map((g) => g[7])),
+    total(groups.map((g) => g[8])),
   ];
   const grouping = [
     t("Model", "模型"),
@@ -559,8 +571,8 @@ export function History(props: PageProps & { usage: boolean }) {
       <p>
         {usage
           ? t(
-              "Cached tokens are part of input. Hit rate uses only requests with reported cache counts. A dash means unknown.",
-              "缓存输入已计入输入总量。命中率仅按上游报告缓存数量的请求计算。横线表示未知。",
+              "Uncached input and hit rate use reported cache counts. USD estimates use Standard API token rates. * excludes requests with missing counts or unknown rates. A dash means unknown.",
+              "未缓存输入和命中率仅统计上游报告缓存数量的请求。费用按标准 API Token 单价估算（USD）。* 表示未计入用量或单价未知的请求。横线表示未知。",
             )
           : t(
               "Metadata retained for 7 days. Prompts and responses are excluded.",
@@ -578,12 +590,20 @@ export function History(props: PageProps & { usage: boolean }) {
               [t("Requests", "请求"), totals[1]],
               [t("Input tokens", "输入 Token"), totals[2]],
               [t("Output tokens", "输出 Token"), totals[3]],
-              [t("Cached input", "缓存输入"), totals[5]],
+              [
+                t("Est. cost (USD)", "预估费用 (USD)"),
+                costUSD(totals[5], totals[6], totals[1]),
+              ],
+              [
+                t("Uncached input", "未缓存输入"),
+                uncached(totals[8], totals[7]),
+              ],
               [
                 t("Cache hit rate", "缓存命中率"),
-                cacheRate(totals[5], totals[6]),
+                cacheRate(totals[7], totals[8]),
               ],
               [t("Missing usage", "缺少用量"), totals[4]],
+              [t("Priced requests", "已计费请求"), totals[6]],
             ] as const
           ).map(([label, value]) => (
             <div key={label}>
@@ -605,9 +625,10 @@ export function History(props: PageProps & { usage: boolean }) {
                   t("Requests", "请求"),
                   t("Input", "输入"),
                   t("Output", "输出"),
-                  t("Cached input", "缓存输入"),
+                  t("Uncached input", "未缓存输入"),
                   t("Cache hit rate", "缓存命中率"),
                   t("Missing usage", "缺少用量"),
+                  t("Est. cost (USD)", "预估费用 (USD)"),
                 ].map((k) => (
                   <th key={k}>{k}</th>
                 ))}
@@ -622,6 +643,8 @@ export function History(props: PageProps & { usage: boolean }) {
                     input,
                     output,
                     missing,
+                    microcents,
+                    priced,
                     cached,
                     inputWithCacheData,
                   ],
@@ -641,9 +664,10 @@ export function History(props: PageProps & { usage: boolean }) {
                     <td>{count}</td>
                     <td>{fmt(input)}</td>
                     <td>{fmt(output)}</td>
-                    <td>{fmt(cached)}</td>
+                    <td>{fmt(uncached(inputWithCacheData, cached))}</td>
                     <td>{cacheRate(cached, inputWithCacheData)}</td>
                     <td>{missing}</td>
+                    <td>{costUSD(microcents, priced, count)}</td>
                   </tr>
                 ),
               )}

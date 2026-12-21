@@ -11,6 +11,10 @@ export const errors: Record<string, [string, string]> = {
     "请恢复 secrets.json 以使用已配置的 API 密钥。",
   ],
   storage_error: ["Could not read or write local data.", "无法读写本地数据。"],
+  invalid_export_path: [
+    "Save a .json file outside the app data folder. Choose a name other than auth.json.",
+    "请在应用数据目录外保存 .json 文件，文件名不能为 auth.json。",
+  ],
   port_busy: [
     "Port is busy. Select another in Settings.",
     "端口被占用，请在设置中更改。",

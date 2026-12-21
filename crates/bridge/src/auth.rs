@@ -33,6 +33,51 @@ fn timestamp(v: &Value) -> Result<i64> {
         .filter(|n| *n > 0)
         .ok_or(INVALID)
 }
+fn token_claims(token: &str) -> Value {
+    token
+        .split('.')
+        .nth(1)
+        .and_then(|s| B64.decode(s).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+// These claims are display hints only. Never use them for routing or deduplication.
+pub fn account_email(grant: &Value) -> Option<String> {
+    let id = token_claims(grant["id_token"].as_str().unwrap_or_default());
+    let access = token_claims(grant["access_token"].as_str().unwrap_or_default());
+    let email = [&id, &access, grant]
+        .into_iter()
+        .flat_map(|v| [&v["email"], &v["https://api.openai.com/profile"]["email"]])
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .find(|s| {
+            s.len() <= 254
+                && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+                && s.split_once('@').is_some_and(|(local, domain)| {
+                    !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+                })
+        })
+        .map(str::to_owned);
+    email
+}
+
+#[test]
+fn full_email_prefers_id_token_then_access_profile() {
+    let jwt = |v: Value| format!("header.{}.sig", B64.encode(v.to_string()));
+    let mut grant = json!({
+        "id_token":jwt(json!({"email":"Name+work@example.org"})),
+        "access_token":jwt(json!({"https://api.openai.com/profile":{"email":"other@example.org"}}))
+    });
+    assert_eq!(
+        account_email(&grant).as_deref(),
+        Some("Name+work@example.org")
+    );
+    grant["id_token"] = json!("opaque");
+    assert_eq!(account_email(&grant).as_deref(), Some("other@example.org"));
+    assert_eq!(account_email(&json!({"email":"bad @example.org"})), None);
+}
+
 pub fn credentials(v: &Value) -> Result<Credentials> {
     if !v.is_object()
         || v.get("tokens").is_some()
@@ -54,12 +99,7 @@ pub fn credentials(v: &Value) -> Result<Credentials> {
     {
         return Err(INVALID);
     }
-    let claims: Value = token
-        .split('.')
-        .nth(1)
-        .and_then(|s| B64.decode(s).ok())
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+    let claims = token_claims(token);
     if claims.get("client_id").is_some_and(|id| id != CLIENT) {
         return Err(INVALID);
     }

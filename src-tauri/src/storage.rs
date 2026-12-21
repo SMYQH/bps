@@ -388,13 +388,33 @@ impl Store {
         if replace.is_none() {
             tx.execute(
                 "INSERT INTO accounts(id,label) VALUES (?,?)",
-                params![id, format!("Account {}", &id[..6])],
+                params![
+                    id,
+                    bridge::auth::account_email(&v)
+                        .unwrap_or_else(|| format!("Account {}", &id[..6]))
+                ],
             )
             .map_err(|_| IO)?;
         }
         write_grant(&path, &v)?;
         tx.commit().map_err(|_| IO)?;
         Ok(id)
+    }
+    pub fn export_account(&self, id: &str, dest: &Path) -> Result<()> {
+        let parent = dest.parent().ok_or(IO)?.canonicalize().map_err(|_| IO)?;
+        if parent.starts_with(self.dir.canonicalize().map_err(|_| IO)?)
+            || !dest
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+            || dest
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("auth.json"))
+        {
+            return Err("invalid_export_path");
+        }
+        let grant = read_json(&self.file(id)?)?;
+        credentials(&grant)?;
+        write_grant(dest, &grant)
     }
     pub fn save_refresh(&self, id: &str, previous: &Value, next: &Value) -> Result<()> {
         let path = self.file(id)?;
@@ -410,7 +430,7 @@ impl Store {
         write_grant(&path, next)
     }
     pub fn edit(&self, id: &str, label: &str, enabled: bool, weight: i32) -> Result<()> {
-        if label.trim().is_empty() || label.len() > 120 || !(1..=100).contains(&weight) {
+        if label.trim().is_empty() || label.len() > 254 || !(1..=100).contains(&weight) {
             return Err("invalid_account");
         }
         if self

@@ -314,9 +314,10 @@ test("usage totals include every page and unknown counts", async ({ page }) => {
     "105",
     "1,155",
     "336",
-    "525",
-    "50%",
+    "650",
+    "38.1%",
     "21",
+    "$0.003981*",
   ]);
 });
 test("removing the selected model resets the test target", async ({ page }) => {
@@ -338,7 +339,7 @@ test("removing the selected model resets the test target", async ({ page }) => {
 test("reject duplicate model IDs before saving", async ({ page }) => {
   await desktop(page);
   await openPage(page, "Models");
-  await page.getByLabel("Model ID").fill("gpt-6.2-sol");
+  await page.getByLabel("Model ID").first().fill("gpt-6.2-sol");
   await expect(button(page, "Save models")).toBeDisabled();
   await expect(page.getByText("Model IDs must be unique.")).toBeVisible();
 });
@@ -442,13 +443,13 @@ test("request logs distinguish cache hits, misses and missing counts", async ({
   await desktop(page);
   await openPage(page, "Request logs");
   await expect(
-    page.getByRole("columnheader", { name: /Cached input/ }),
+    page.getByRole("columnheader", { name: /Uncached input/ }),
   ).toBeVisible();
   const rows = page.locator("tbody tr");
   await expect(rows.nth(0)).toContainText("unsupported_call");
   await expect(rows.nth(0).locator("td").last()).toHaveText("— / —");
-  await expect(rows.nth(1).locator("td").last()).toHaveText("0 / 0%");
-  await expect(rows.nth(2).locator("td").last()).toHaveText("8 / 72.7%");
+  await expect(rows.nth(1).locator("td").last()).toHaveText("11 / 0%");
+  await expect(rows.nth(2).locator("td").last()).toHaveText("3 / 72.7%");
 });
 test("usage shows reported tokens separately and marks missing usage", async ({
   page,
@@ -458,8 +459,9 @@ test("usage shows reported tokens separately and marks missing usage", async ({
   const summary = page.getByRole("region", { name: "Usage summary" });
   await expect(summary).toContainText("1,155");
   await expect(summary).toContainText("336");
-  await expect(summary).toContainText("525");
-  await expect(summary).toContainText("50%");
+  await expect(summary).toContainText("Uncached input650");
+  await expect(summary).toContainText("38.1%");
+  await expect(summary).toContainText("Est. cost (USD)$0.003981*");
   await expect(summary).toContainText("21");
   await page.getByRole("searchbox").fill("absent");
   await expect(page.getByText("No matching requests")).toBeVisible();
@@ -496,6 +498,31 @@ test("unregistered CC Switch prevents opening an import", async ({ page }) => {
   await openPage(page, "Integrations");
   await expect(button(page, "Import into CC Switch")).toBeDisabled();
 });
+test("Chinese usage shows USD and uncached input by day", async ({ page }) => {
+  await desktop(page, { language: "zh" });
+  await openPage(page, "Token 用量");
+  await page.getByLabel("分组方式").selectOption("day");
+  const summary = page.getByRole("region", { name: "用量概览" });
+  await expect(summary).toContainText("未缓存输入650");
+  await expect(summary).toContainText("预估费用 (USD)$0.003981*");
+  await expect(
+    page.locator("tbody tr").first().locator("td").last(),
+  ).toHaveText("$0.003981*");
+});
+test("OAuth export requires consent and sends only the selected account ID", async ({
+  page,
+}) => {
+  await desktop(page);
+  await openPage(page, "Accounts");
+  const action = button(page, "Export OAuth JSON").last();
+  page.once("dialog", (d) => d.dismiss());
+  await action.click();
+  expect(await calls(page, "export_account")).toEqual([]);
+  page.once("dialog", (d) => d.accept());
+  await action.click();
+  expect(await calls(page, "export_account")).toEqual([{ id: "def456" }]);
+  await expect(page.getByRole("status")).toContainText("OAuth JSON exported");
+});
 test("account deletion needs confirmation", async ({ page }) => {
   await desktop(page);
   await openPage(page, "Accounts");
@@ -524,7 +551,7 @@ test("model order and account restrictions survive save", async ({ page }) => {
   await button(page, "Save models").click();
   await openPage(page, "Dashboard");
   await openPage(page, "Models");
-  await expect(page.getByLabel("Default model")).toHaveValue("gpt-6.2-astra");
+  await expect(page.getByLabel("Default model")).toHaveValue("gpt-6-luna");
   await expect(page.getByLabel("Research").first()).toBeChecked();
 });
 test("API test requires a nonempty prompt and explicit confirmation", async ({

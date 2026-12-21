@@ -310,7 +310,7 @@ fn model_rules_only_apply_to_the_selected_effort() {
     let effort = |request: &Value, model| {
         prepare(request, model, "medium").map(|q| q.body["reasoning_effort"].clone())
     };
-    for model in ["gpt-6.2-sol", "gpt-6.2-astra"] {
+    for model in ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-luna"] {
         assert_eq!(effort(&request, model), Ok(json!("high")));
     }
     request["reasoning"]["effort"] = json!("");

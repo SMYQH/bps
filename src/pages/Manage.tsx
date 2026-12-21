@@ -14,6 +14,7 @@ import {
   AppWindow,
   Copy,
   ExternalLink,
+  FileDown,
   FileUp,
   Fingerprint,
   Globe,
@@ -98,7 +99,7 @@ function AccountRow({ a, s, run, t }: PageProps & { a: Account }) {
           {t("Name", "名称")}
           <input
             value={name}
-            maxLength={40}
+            maxLength={254}
             onChange={(e) => setName(e.target.value)}
           />
         </label>
@@ -126,6 +127,25 @@ function AccountRow({ a, s, run, t }: PageProps & { a: Account }) {
         </Button>
         <Button
           className="ml-auto"
+          disabled={a.invalid}
+          onClick={() =>
+            confirm(
+              t(
+                "This JSON contains plaintext OAuth credentials. Anyone with the file can use this account. Save it in a private location?",
+                "此 JSON 包含明文 OAuth 凭据。持有文件的人可使用此账号。是否保存到安全的私人目录？",
+              ),
+            ) &&
+            run(
+              "export_account",
+              { id: a.id },
+              t("OAuth JSON exported", "已导出 OAuth JSON"),
+            )
+          }
+        >
+          <FileDown />
+          {t("Export OAuth JSON", "导出 OAuth JSON")}
+        </Button>
+        <Button
           variant="ghost"
           title={t("Remove", "删除")}
           onClick={() =>

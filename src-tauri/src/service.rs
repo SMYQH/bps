@@ -28,7 +28,7 @@ impl Default for Config {
             port: 8790,
             limit: 4,
             language: "system".into(),
-            models: ["gpt-6.2-sol", "gpt-6.2-astra"]
+            models: ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-luna"]
                 .map(|id| Model {
                     id: id.into(),
                     effort: "medium".into(),
@@ -68,6 +68,27 @@ impl Config {
     }
 }
 impl Store {
+    fn upgrade_default_models(&self) -> Result<()> {
+        if self.get("luna_defaults")?.is_some() {
+            return Ok(());
+        }
+        let mut cfg = self.config()?;
+        if cfg
+            .models
+            .iter()
+            .map(|m| m.id.as_str())
+            .eq(["gpt-6.2-sol", "gpt-6.2-astra"])
+            && cfg
+                .models
+                .iter()
+                .all(|m| m.effort == "medium" && m.accounts.is_empty())
+        {
+            cfg.models = Config::default().models;
+            self.set("config", &serde_json::to_string(&cfg).map_err(|_| IO)?)?;
+        }
+        self.set("luna_defaults", "1")
+    }
+
     pub fn config(&self) -> Result<Config> {
         let cfg: Config = self
             .get("config")?
@@ -139,6 +160,7 @@ pub struct Desktop {
 impl Desktop {
     pub fn new(store: Store, portable: bool) -> Result<Self> {
         store.prune()?;
+        store.upgrade_default_models()?;
         let d = Self {
             store: Arc::new(Mutex::new(store)),
             pool: Pool::default(),

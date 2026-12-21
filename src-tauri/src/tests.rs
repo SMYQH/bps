@@ -1,5 +1,28 @@
 use super::*;
 #[test]
+fn upgrade_only_adds_luna_to_untouched_defaults_once() {
+    for customized in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = storage::Store::open(dir.path().into()).unwrap();
+        let mut cfg = store.config().unwrap();
+        assert_eq!(cfg.models.pop().unwrap().id, "gpt-6-luna");
+        cfg.port = 8791;
+        if customized {
+            cfg.models[0].accounts.push("limited".into());
+        }
+        let old = serde_json::to_string(&cfg).unwrap();
+        store.set("config", &old).unwrap();
+        let d = Desktop::new(store, true).unwrap();
+        let updated = d.store.lock().unwrap().config().unwrap();
+        assert_eq!(updated.port, 8791);
+        assert_eq!(updated.models.len(), if customized { 2 } else { 3 });
+        d.store.lock().unwrap().set("config", &old).unwrap();
+        drop(d);
+        let d = Desktop::new(storage::Store::open(dir.path().into()).unwrap(), true).unwrap();
+        assert_eq!(d.store.lock().unwrap().config().unwrap().models.len(), 2);
+    }
+}
+#[test]
 fn history_is_bounded_and_ordered() {
     let dir = tempfile::tempdir().unwrap();
     let store = storage::Store::open(dir.path().into()).unwrap();

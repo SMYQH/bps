@@ -156,6 +156,7 @@ fn main() {
             cancel_login,
             confirm_login,
             edit_account,
+            export_account,
             remove_account,
             codex,
             integration,

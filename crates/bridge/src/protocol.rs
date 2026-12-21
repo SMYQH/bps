@@ -344,8 +344,8 @@ pub fn prepare(src: &V, model: &str, default_effort: &str) -> Result<Prepared> {
         None => parse_effort(default_effort)?,
     };
     let effort = match (model, selected) {
-        ("gpt-6.2-sol" | "gpt-6.2-astra", "ultra") => return Err("invalid_effort"),
-        ("gpt-6.2-sol" | "gpt-6.2-astra", "max") => "max",
+        ("gpt-6.2-sol" | "gpt-6.2-astra" | "gpt-6-luna", "ultra") => return Err("invalid_effort"),
+        ("gpt-6.2-sol" | "gpt-6.2-astra" | "gpt-6-luna", "max") => "max",
         (_, "max" | "ultra") => "xhigh",
         (_, value) => value,
     };

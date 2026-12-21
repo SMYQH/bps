@@ -3,6 +3,35 @@ use serde_json::json;
 use tempfile::tempdir;
 
 #[test]
+fn export_preserves_latest_grant_and_replacement_preserves_label() {
+    let dir = tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("data")).unwrap();
+    let email = "Long.account.name+workspace-1234567890@example.org";
+    let old = json!({"access_token":"first","account_id":"one","email":email});
+    let id = store.add(old, None).unwrap();
+    assert_eq!(store.accounts().unwrap()[0].label, email);
+    store.edit(&id, "Personal", true, 1).unwrap();
+    let current = json!({"access_token":"second","account_id":"one","refresh_token":"private-rt","email":"new@example.org"});
+    store.add(current.clone(), Some(&id)).unwrap();
+    assert_eq!(store.accounts().unwrap()[0].label, "Personal");
+    let dest = dir.path().join("oauth.json");
+    store.export_account(&id, &dest).unwrap();
+    let exported = read_json(&dest).unwrap();
+    assert!(exported == current);
+    assert_eq!(store.duplicate(&exported).unwrap(), Some(id.clone()));
+    for bad in [
+        store.file(&id).unwrap(),
+        dir.path().join("AUTH.json"),
+        dir.path().join("file.txt"),
+    ] {
+        assert_eq!(store.export_account(&id, &bad), Err("invalid_export_path"));
+    }
+    assert!(store.export_account("../bad", &dest).is_err());
+    store.remove(&id).unwrap();
+    assert!(store.export_account(&id, &dest).is_err());
+}
+
+#[test]
 fn upstream_proxy_defaults_to_10808_and_preserves_saved_choices() {
     let dir = tempdir().unwrap();
     let open = || Store::open(dir.path().into()).unwrap();

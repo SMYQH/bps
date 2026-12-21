@@ -17,6 +17,17 @@ pub fn edit_account(
     d.reload()
 }
 #[tauri::command]
+pub async fn export_account(d: State<'_, Desktop>, id: String) -> Result<()> {
+    let dest = rfd::AsyncFileDialog::new()
+        .add_filter("BPS OAuth", &["json"])
+        .set_file_name("oauth.json")
+        .save_file()
+        .await
+        .ok_or("cancelled")?;
+    d.store.lock().unwrap().export_account(&id, dest.path())
+}
+
+#[tauri::command]
 pub fn remove_account(d: State<Desktop>, id: String) -> Result<()> {
     d.store.lock().unwrap().remove(&id)?;
     d.reload()

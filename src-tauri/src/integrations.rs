@@ -18,6 +18,26 @@ pub fn open_url(url: &str) -> Result<()> {
         .map_err(|_| IO)?;
     Ok(())
 }
+fn open_cc_link(url: &str) -> Result<()> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    let uri: Vec<_> = url.encode_utf16().chain([0]).collect();
+    // SAFETY: the generated URI is NUL-terminated and lives through the call.
+    let result = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            windows_sys::w!("open"),
+            uri.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result as isize <= 32 {
+        return Err("cc_launch_failed");
+    }
+    Ok(())
+}
 pub fn link(port: u16, model: &str) -> String {
     let mut u = reqwest::Url::parse("ccswitch://v1/import").unwrap();
     u.query_pairs_mut().extend_pairs([
@@ -222,7 +242,18 @@ fn change(s: &Store, file: &std::path::Path, restore: bool, rev: Option<String>)
     };
     let pair = (before.as_deref(), after.as_deref());
     let content_revision = revision(pair.0, pair.1);
-    let preview = json!({"before":summary(pair.0)?,"after":summary(pair.1)?,"revision":revision(Some(&key),Some(&content_revision)),"conflict":conflict,"removed_auth":removed_auth,"same":before==after,"path":file});
+    let (current, invalid_current) = match summary(pair.0) {
+        Ok(value) => (value, false),
+        Err("invalid_config") if restore => (Value::Null, true),
+        Err(error) => return Err(error),
+    };
+    let next = summary(pair.1).map_err(|e| if restore { "invalid_backup" } else { e })?;
+    let preview = json!({
+        "before":current, "invalid_current":invalid_current, "after":next,
+        "revision":revision(Some(&key),Some(&content_revision)),
+        "conflict":conflict && before != after, "removed_auth":removed_auth,
+        "same":before==after, "path":file
+    });
     if let Some(rev) = rev {
         ensure_revision(Some(&key), Some(&content_revision), &rev)?;
         if before == after {
@@ -251,7 +282,10 @@ fn change(s: &Store, file: &std::path::Path, restore: bool, rev: Option<String>)
         if read(&target)? != after {
             return Err(IO);
         }
-        s.set(&key, &id)?;
+        // Keep the damaged copy for manual recovery without replacing the valid restore point.
+        if !invalid_current {
+            s.set(&key, &id)?;
+        }
     }
     Ok(preview)
 }
@@ -262,34 +296,40 @@ pub fn codex(d: State<Desktop>, restore: bool, revision: Option<String>) -> Resu
 #[tauri::command]
 pub fn integration(d: State<Desktop>, action: String) -> Result<()> {
     let s = d.store.lock().unwrap();
-    match action.as_str() {
-        "direct" | "cc" => s.set("mode", &action),
+    integrate(&s, &action, detected, open_cc_link)
+}
+fn integrate(
+    s: &Store,
+    action: &str,
+    registered: impl FnOnce() -> bool,
+    launch: impl FnOnce(&str) -> Result<()>,
+) -> Result<()> {
+    match action {
+        "direct" | "cc" => s.set("mode", action),
         "reset" => {
             s.db.execute("DELETE FROM settings WHERE key='sent'", [])
                 .map_err(|_| IO)?;
             Ok(())
         }
         "import"
-            if detected()
+            if registered()
                 && s.get("mode")?.as_deref() == Some("cc")
                 && s.get("sent")?.is_none() =>
         {
             let cfg = s.config()?;
             let model = &cfg.models[0].id;
-            s.set(
-                "sent",
-                &format!(
-                    "127.0.0.1:{}/v1 · {} · {}",
-                    cfg.port,
-                    model,
-                    if s.secrets()?.key.is_empty() {
-                        "Open"
-                    } else {
-                        "API Key"
-                    }
-                ),
-            )?;
-            open_url(&link(cfg.port, model))
+            let description = format!(
+                "127.0.0.1:{}/v1 · {} · {}",
+                cfg.port,
+                model,
+                if s.secrets()?.key.is_empty() {
+                    "Open"
+                } else {
+                    "API Key"
+                }
+            );
+            launch(&link(cfg.port, model))?;
+            s.set("sent", &description)
         }
         "device" => open_url(bridge::auth::DEVICE_PAGE),
         "download" => open_url("https://github.com/SMYQH/bps/releases/latest"),
@@ -299,6 +339,45 @@ pub fn integration(d: State<Desktop>, action: String) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn failed_import_can_retry_but_success_blocks_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path().join("data")).unwrap();
+        s.set("mode", "cc").unwrap();
+        assert_eq!(
+            integrate(&s, "import", || true, |_| Err("cc_launch_failed")),
+            Err("cc_launch_failed")
+        );
+        assert!(s.get("sent").unwrap().is_none());
+        integrate(
+            &s,
+            "import",
+            || true,
+            |url| {
+                let url = reqwest::Url::parse(url).unwrap();
+                assert_eq!(url.scheme(), "ccswitch");
+                assert_eq!(url.host_str(), Some("v1"));
+                assert_eq!(url.path(), "/import");
+                let params: std::collections::HashMap<_, _> = url.query_pairs().collect();
+                assert_eq!(params["resource"], "provider");
+                assert_eq!(params["name"], "Smarter GPT");
+                assert_eq!(
+                    params["endpoint"],
+                    format!("http://127.0.0.1:{}/v1", s.config().unwrap().port)
+                );
+                assert_eq!(params["model"], s.config().unwrap().models[0].id);
+                assert_eq!(params["apiKey"], "local-placeholder");
+                assert!(s.get("sent").unwrap().is_none());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(s.get("sent").unwrap().is_some());
+        assert_eq!(
+            integrate(&s, "import", || true, |_| panic!("duplicate import")),
+            Err("cc_managed")
+        );
+    }
     fn apply(s: &Store, file: &std::path::Path, restore: bool) {
         let preview = change(s, file, restore, None).unwrap();
         change(
@@ -308,6 +387,32 @@ mod tests {
             Some(preview["revision"].as_str().unwrap().into()),
         )
         .unwrap();
+    }
+    #[test]
+    fn restore_handles_invalid_current_toml_without_exposing_or_losing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path().join("data")).unwrap();
+        let file = dir.path().join("config.toml");
+        fs::write(&file, "model = 'original'").unwrap();
+        apply(&s, &file, false);
+        fs::write(&file, "token = 'private").unwrap();
+        assert_eq!(change(&s, &file, false, None), Err("invalid_config"));
+        let preview = change(&s, &file, true, None).unwrap();
+        assert_eq!(preview["conflict"], true);
+        assert_eq!(preview["invalid_current"], true);
+        assert_eq!(preview["after"]["model"], "original");
+        assert!(!preview.to_string().contains("private"));
+        fs::write(&file, "token = 'changed").unwrap();
+        let rev = preview["revision"].as_str().unwrap().to_owned();
+        assert_eq!(change(&s, &file, true, Some(rev)), Err("stale"));
+        apply(&s, &file, true);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "model = 'original'");
+        assert!(fs::read_dir(s.dir.join("backups")).unwrap().any(|entry| {
+            let record: Backup =
+                serde_json::from_slice(&fs::read(entry.unwrap().path()).unwrap()).unwrap();
+            matches!(record.previous, Previous::Contents(text) if text == "token = 'changed")
+        }));
+        assert_eq!(change(&s, &file, true, None).unwrap()["same"], true);
     }
     #[test]
     fn restore_is_scoped_to_the_original_home() {
@@ -366,7 +471,9 @@ mod tests {
         other["path"] = json!(dir.path().join("another.toml"));
         let mut bad_hash = original.clone();
         bad_hash["hash"] = json!("broken");
-        for malformed in [missing, wrong, other, bad_hash, json!({})] {
+        let mut bad_toml = original.clone();
+        bad_toml["previous"] = json!({"Contents":"model = '"});
+        for malformed in [missing, wrong, other, bad_hash, bad_toml, json!({})] {
             fs::write(&backup, malformed.to_string()).unwrap();
             assert!(change(&s, &file, true, None).is_err());
             assert!(file.exists());

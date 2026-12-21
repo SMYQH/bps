@@ -3577,7 +3577,7 @@ dependencies = [
 
 [[package]]
 name = "smarter-gpt"
-version = "0.1.1"
+version = "0.1.3"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -3602,6 +3602,7 @@ dependencies = [
  "tokio-util",
  "toml_edit 0.23.10+spec-1.0.0",
  "uuid",
+ "windows-sys 0.61.2",
  "winreg 0.55.0",
 ]
 

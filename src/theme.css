@@ -783,7 +783,8 @@ dialog .line {
 }
 .usage-summary {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  row-gap: 16px;
   padding: 16px 0;
   border: 1px solid var(--line);
   border-radius: 8px;
@@ -792,8 +793,16 @@ dialog .line {
 .usage-summary > div {
   padding: 0 clamp(12px, 1.45vw, 22px);
 }
-.usage-summary > div + div {
+.usage-summary > div:not(:nth-child(3n + 1)) {
   border-left: 1px solid var(--line);
+}
+@media (min-width: 1320px) {
+  .usage-summary {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+  .usage-summary > div:nth-child(4) {
+    border-left: 1px solid var(--line);
+  }
 }
 .usage-summary strong {
   font-variant-numeric: tabular-nums;

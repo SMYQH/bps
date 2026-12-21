@@ -1,5 +1,12 @@
 import { test, expect } from "vitest";
-import { total, buckets } from "./metrics";
+import { total, buckets, cacheRate } from "./metrics";
+test("cache rate distinguishes missing counts, zero inputs and misses", () => {
+  expect(cacheRate(null, 100)).toBe("—");
+  expect(cacheRate(0, 0)).toBe("—");
+  expect(cacheRate(0, 100)).toBe("0%");
+  expect(cacheRate(8, 11)).toBe("72.7%");
+  expect(cacheRate(100, 100)).toBe("100%");
+});
 test("unknown_usage_is_not_zero", () => {
   expect(total([null, null])).toBeNull();
   expect(total([null, 0, 2])).toBe(2);

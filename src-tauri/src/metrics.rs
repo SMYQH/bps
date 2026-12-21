@@ -15,7 +15,16 @@ pub struct Query {
     snapshot: Option<i64>,
 }
 
-type UsageGroup = (String, i64, Option<i64>, Option<i64>, i64);
+// The last two sums cover the same requests so missing cache counts never count as misses.
+type UsageGroup = (
+    String,
+    i64,
+    Option<i64>,
+    Option<i64>,
+    i64,
+    Option<i64>,
+    Option<i64>,
+);
 
 #[derive(Default, Serialize)]
 pub struct Metrics {
@@ -57,11 +66,26 @@ impl Store {
             _ => return Err("invalid_settings"),
         };
         if !group.is_empty() {
-            let mut stmt = self.db.prepare(&format!("SELECT {group}, count(*), sum(r.input), sum(r.output),
-                sum(r.input IS NULL OR r.output IS NULL) {filter} GROUP BY 1 ORDER BY max(r.at) DESC")).map_err(|_| IO)?;
+            let mut stmt = self
+                .db
+                .prepare(&format!(
+                    "SELECT {group}, count(*), sum(r.input), sum(r.output),
+                sum(r.input IS NULL OR r.output IS NULL), sum(r.cached_input),
+                sum(CASE WHEN r.cached_input IS NOT NULL THEN r.input END)
+                {filter} GROUP BY 1 ORDER BY max(r.at) DESC"
+                ))
+                .map_err(|_| IO)?;
             result.groups = stmt
                 .query_map(args.as_slice(), |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
                 })
                 .map_err(|_| IO)?
                 .collect::<rusqlite::Result<_>>()
@@ -86,7 +110,7 @@ impl Store {
             "AND r.rowid <= ?"
         };
         args.extend([&limit as &dyn rusqlite::ToSql, &q.offset]);
-        let mut stmt = self.db.prepare(&format!("SELECT r.id,r.at,r.account,r.model,r.outcome,r.ms,r.first_ms,r.input,r.output,r.test
+        let mut stmt = self.db.prepare(&format!("SELECT r.id,r.at,r.account,r.model,r.outcome,r.ms,r.first_ms,r.input,r.output,r.test,r.cached_input
             {filter} {boundary} ORDER BY r.at DESC, r.rowid DESC LIMIT ? OFFSET ?")).map_err(|_| IO)?;
         result.rows = stmt
             .query_map(args.as_slice(), |r| {
@@ -101,6 +125,7 @@ impl Store {
                     input: r.get(7)?,
                     output: r.get(8)?,
                     test: r.get(9)?,
+                    cached_input: r.get(10)?,
                 })
             })
             .map_err(|_| IO)?
@@ -137,6 +162,53 @@ pub async fn metrics(d: State<'_, Desktop>, query: Query) -> Result<Metrics> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_requests_do_not_dilute_cache_hit_rate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join(".smarter-gpt"), b"Smarter GPT data v1").unwrap();
+        let db = rusqlite::Connection::open(path.join("smarter-gpt.db")).unwrap();
+        db.execute_batch(include_str!("../migrations/001_init.sql"))
+            .unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        db.execute(
+            "INSERT INTO requests VALUES('legacy',?,'a','m','ok',1,1,900,2,0)",
+            [now],
+        )
+        .unwrap();
+        drop(db);
+        let s = Store::open(path.clone()).unwrap();
+        for (id, input, cached) in [("hit", 80, 75), ("miss", 20, 0)] {
+            s.record(&Summary {
+                id: id.into(),
+                at: now,
+                account: "a".into(),
+                model: "m".into(),
+                input: Some(input),
+                output: Some(2),
+                cached_input: Some(cached),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        drop(s);
+        let s = Store::open(path).unwrap();
+        let rows = s.metrics(&Query::default()).unwrap().rows;
+        assert_eq!(rows[0].cached_input, Some(0));
+        assert_eq!(rows[1].cached_input, Some(75));
+        assert_eq!(rows[2].cached_input, None);
+        for view in ["model", "account", "day"] {
+            let q = Query {
+                view: view.into(),
+                ..Default::default()
+            };
+            let groups = s.metrics(&q).unwrap().groups;
+            assert_eq!(groups[0].2, Some(1000));
+            assert_eq!(groups[0].5, Some(75));
+            assert_eq!(groups[0].6, Some(100));
+        }
+    }
     #[test]
     fn later_completions_do_not_shift_pages() {
         let dir = tempfile::tempdir().unwrap();
@@ -195,7 +267,7 @@ mod tests {
         };
         assert_eq!(
             s.metrics(&q).unwrap().groups,
-            vec![(id.clone(), 1, None, Some(0), 1)]
+            vec![(id.clone(), 1, None, Some(0), 1, None, None)]
         );
         q.search = "Team%50".into();
         assert!(s.metrics(&q).unwrap().groups.is_empty());
@@ -234,7 +306,7 @@ mod tests {
         query.view = "model".into();
         assert_eq!(
             s.metrics(&query).unwrap().groups,
-            vec![("Demo".into(), 105, Some(420), None, 105)]
+            vec![("Demo".into(), 105, Some(420), None, 105, None, None)]
         );
         query.search = "missing".into();
         assert!(s.metrics(&query).unwrap().groups.is_empty());

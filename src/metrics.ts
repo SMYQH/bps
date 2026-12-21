@@ -1,3 +1,7 @@
+export function cacheRate(cached: number | null, input: number | null) {
+  if (cached == null || input == null || input <= 0) return "—";
+  return Math.round((cached / input) * 1000) / 10 + "%";
+}
 export function total(values: (number | null)[]) {
   const known = values.filter((v): v is number => v != null);
   return known.length ? known.reduce((a, b) => a + b, 0) : null;

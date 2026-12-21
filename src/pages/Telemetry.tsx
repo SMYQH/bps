@@ -14,7 +14,7 @@ import {
   Waypoints,
 } from "lucide-react";
 import { available, base, type PageProps, type Row } from "../types";
-import { total, buckets, type Minute } from "../metrics";
+import { total, buckets, cacheRate, type Minute } from "../metrics";
 const fmt = (v: number | null) => (v == null ? "—" : v.toLocaleString());
 const time = (v: number) =>
   new Date(v).toLocaleTimeString([], {
@@ -25,7 +25,15 @@ const time = (v: number) =>
   });
 const pct = (n: number, d: number) =>
   d ? Math.round((n / d) * 100) + "%" : "—";
-type Group = [string, number, number | null, number | null, number];
+type Group = [
+  key: string,
+  count: number,
+  input: number | null,
+  output: number | null,
+  missing: number,
+  cached: number | null,
+  inputWithCacheData: number | null,
+];
 type LogSnapshot = { rowid: number; since: number };
 type Metrics = {
   rows: Row[];
@@ -379,6 +387,7 @@ function Table({
               t("First delta", "首个增量"),
               t("Duration", "耗时"),
               t("In / Out", "输入 / 输出"),
+              t("Cached input / Hit rate", "缓存输入 / 命中率"),
             ].map((v) => (
               <th key={v}>{v}</th>
             ))}
@@ -400,15 +409,22 @@ function Table({
               </td>
               <td>
                 <span
+                  title={r.outcome}
                   className={"tag " + (r.outcome === "ok" ? "good" : "bad")}
                 >
-                  {r.outcome}
+                  {r.outcome.split("/")[0]}
                 </span>
+                {r.outcome.includes("/") && (
+                  <small className="block">{r.outcome.split("/")[1]}</small>
+                )}
               </td>
               <td>{r.first_ms == null ? "—" : r.first_ms + " ms"}</td>
               <td>{r.ms} ms</td>
               <td>
                 {fmt(r.input)} / {fmt(r.output)}
+              </td>
+              <td>
+                {fmt(r.cached_input)} / {cacheRate(r.cached_input, r.input)}
               </td>
             </tr>
           ))}
@@ -448,6 +464,8 @@ export function History(props: PageProps & { usage: boolean }) {
     total(groups.map((g) => g[2])),
     total(groups.map((g) => g[3])),
     groups.reduce((n, g) => n + g[4], 0),
+    total(groups.map((g) => g[5])),
+    total(groups.map((g) => g[6])),
   ];
   const grouping = [
     t("Model", "模型"),
@@ -541,8 +559,8 @@ export function History(props: PageProps & { usage: boolean }) {
       <p>
         {usage
           ? t(
-              "Only reported token counts are included. A dash means unknown.",
-              "仅统计上游返回的 Token 数量。横线表示未知。",
+              "Cached tokens are part of input. Hit rate uses only requests with reported cache counts. A dash means unknown.",
+              "缓存输入已计入输入总量。命中率仅按上游报告缓存数量的请求计算。横线表示未知。",
             )
           : t(
               "Metadata retained for 7 days. Prompts and responses are excluded.",
@@ -560,12 +578,17 @@ export function History(props: PageProps & { usage: boolean }) {
               [t("Requests", "请求"), totals[1]],
               [t("Input tokens", "输入 Token"), totals[2]],
               [t("Output tokens", "输出 Token"), totals[3]],
+              [t("Cached input", "缓存输入"), totals[5]],
+              [
+                t("Cache hit rate", "缓存命中率"),
+                cacheRate(totals[5], totals[6]),
+              ],
               [t("Missing usage", "缺少用量"), totals[4]],
             ] as const
           ).map(([label, value]) => (
             <div key={label}>
               <small>{label}</small>
-              <strong>{fmt(value)}</strong>
+              <strong>{typeof value === "string" ? value : fmt(value)}</strong>
             </div>
           ))}
         </div>
@@ -582,6 +605,8 @@ export function History(props: PageProps & { usage: boolean }) {
                   t("Requests", "请求"),
                   t("Input", "输入"),
                   t("Output", "输出"),
+                  t("Cached input", "缓存输入"),
+                  t("Cache hit rate", "缓存命中率"),
                   t("Missing usage", "缺少用量"),
                 ].map((k) => (
                   <th key={k}>{k}</th>
@@ -590,7 +615,18 @@ export function History(props: PageProps & { usage: boolean }) {
             </thead>
             <tbody>
               {[...groups, totals].map(
-                ([key, count, input, output, missing], i) => (
+                (
+                  [
+                    key,
+                    count,
+                    input,
+                    output,
+                    missing,
+                    cached,
+                    inputWithCacheData,
+                  ],
+                  i,
+                ) => (
                   <tr key={i}>
                     <td title={i === groups.length ? key : groupName(key)}>
                       {i === groups.length ? key : groupName(key)}
@@ -605,6 +641,8 @@ export function History(props: PageProps & { usage: boolean }) {
                     <td>{count}</td>
                     <td>{fmt(input)}</td>
                     <td>{fmt(output)}</td>
+                    <td>{fmt(cached)}</td>
+                    <td>{cacheRate(cached, inputWithCacheData)}</td>
                     <td>{missing}</td>
                   </tr>
                 ),

@@ -59,7 +59,7 @@ export async function desktop(page: Page, options: Scenario = {}) {
       sent: null,
       backup: true,
       portable: true,
-      version: "0.1.1",
+      version: "0.1.3",
       dir: "C:/Users/Developer/Documents/Smarter GPT/data",
       autostart: false,
       status: { abc123: [0, 0, false] },
@@ -108,8 +108,14 @@ export async function desktop(page: Page, options: Scenario = {}) {
           model: i === 104 ? "archived-model" : model,
           ms: 300 + i,
           first_ms: 80,
-          outcome: i % 5 ? "ok" : "incomplete",
+          outcome:
+            i === 0
+              ? "invalid_output/unsupported_call"
+              : i % 5
+                ? "ok"
+                : "incomplete",
           input: 11,
+          cached_input: i === 0 ? null : i === 1 ? 0 : 8,
           output: i % 5 ? 4 : null,
           test: i === 0,
         }));
@@ -185,6 +191,8 @@ export async function desktop(page: Page, options: Scenario = {}) {
                         1155,
                         336,
                         21,
+                        525,
+                        1050,
                       ],
                     ]
                   : [],
@@ -253,7 +261,8 @@ export async function desktop(page: Page, options: Scenario = {}) {
             case "codex":
               return {
                 path: "C:/Users/Developer/.codex/config.toml",
-                before: { model: "old" },
+                before: args.restore ? null : { model: "old" },
+                invalid_current: args.restore,
                 after: { model },
                 conflict: args.restore,
                 removed_auth: !args.restore,

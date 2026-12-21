@@ -552,17 +552,31 @@ impl Prepared {
                 | "basispoints.response.heartbeat"
         )
     }
-    pub fn translate(&mut self, mut e: V) -> Result<Vec<V>> {
+    // Only fixed diagnostic labels reach local logs. Keep the client contract unchanged.
+    pub(crate) fn client_error(reason: &'static str) -> &'static str {
+        if reason.starts_with("invalid_output/") {
+            BAD
+        } else {
+            reason
+        }
+    }
+    pub fn translate(&mut self, e: V) -> Result<Vec<V>> {
+        self.translate_detailed(e).map_err(Self::client_error)
+    }
+    pub(crate) fn translate_detailed(&mut self, mut e: V) -> Result<Vec<V>> {
         let kind = field(&e, "type").to_owned();
         if Self::control(&e) {
             return Ok(vec![]);
+        }
+        if kind == "basispoints.response.server_draining" {
+            return Err("server_draining");
         }
         if !kind.starts_with("response.")
             || !kind
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
         {
-            return Err(BAD);
+            return Err("invalid_output/event_type");
         }
         e.as_object_mut()
             .ok_or(BAD)?
@@ -571,7 +585,7 @@ impl Prepared {
             return Ok(vec![]);
         }
         if field(&e["item"], "type").ends_with("_call") && !tool(&e["item"]) {
-            return Err(BAD);
+            return Err("invalid_output/unsupported_call");
         }
         if tool(&e["item"]) {
             if kind == "response.output_item.done" {
@@ -591,7 +605,7 @@ impl Prepared {
             if !response.is_object()
                 || !(response["text"].is_null() || response["text"].is_object())
             {
-                return Err(BAD);
+                return Err("invalid_output/text_format");
             }
             response["text"]["format"] = structured.format.clone();
         }
@@ -600,10 +614,13 @@ impl Prepared {
             // Keep partial text and the reason without exposing unfinished tool calls.
             if let Some(output) = e.get_mut("response").and_then(|r| r.get_mut("output")) {
                 if !output.is_null() {
-                    output.as_array_mut().ok_or(BAD)?.retain(|item| {
-                        !field(item, "type").ends_with("_call")
-                            && !(self.structured.is_some() && item["type"] == "message")
-                    });
+                    output
+                        .as_array_mut()
+                        .ok_or("invalid_output/output_array")?
+                        .retain(|item| {
+                            !field(item, "type").ends_with("_call")
+                                && !(self.structured.is_some() && item["type"] == "message")
+                        });
                 }
             }
         } else {
@@ -611,24 +628,33 @@ impl Prepared {
                 .get("status")
                 .is_some_and(|s| s != "completed")
             {
-                return Err(BAD);
+                return Err("invalid_output/status");
             }
             let mut emitted = HashSet::new();
-            let output = e["response"]["output"].as_array_mut().ok_or(BAD)?;
+            let output = e["response"]["output"]
+                .as_array_mut()
+                .ok_or("invalid_output/output_array")?;
             if !self.parallel_tool_calls && output.iter().filter(|item| tool(item)).nth(1).is_some()
             {
-                return Err(BAD);
+                return Err("invalid_output/parallel_calls");
             }
             if let Some(structured) = &self.structured {
-                validate_answer(&structured.validator, output)?;
+                validate_answer(&structured.validator, output)
+                    .map_err(|_| "invalid_output/structured_answer")?;
             }
             for (i, item) in output.iter_mut().enumerate() {
                 if tool(item) {
-                    *item = self.convert(item)?;
+                    *item = self.convert(item).map_err(|e| {
+                        if e == BAD {
+                            "invalid_output/tool_contract"
+                        } else {
+                            e
+                        }
+                    })?;
                     let id = field(item, "call_id").to_owned();
                     self.pending.remove(&id);
                     if !emitted.insert(id) {
-                        return Err(BAD);
+                        return Err("invalid_output/duplicate_call");
                     }
                     let (field, prefix) = if item["type"] == "custom_tool_call" {
                         ("input", "response.custom_tool_call_input")
@@ -644,14 +670,14 @@ impl Prepared {
  json!({"type":"response.output_item.done","output_index":i,"item":item})]);
                 } else if item["type"] == "message" {
                     if self.structured.is_some() {
-                        emit_message(&mut result, i, item)?;
+                        emit_message(&mut result, i, item).map_err(|_| "invalid_output/message")?;
                     }
                 } else if field(item, "type").ends_with("_call") {
-                    return Err(BAD);
+                    return Err("invalid_output/unsupported_call");
                 }
             }
             if !self.pending.is_empty() {
-                return Err(BAD);
+                return Err("invalid_output/missing_call");
             }
         }
         result.push(e);

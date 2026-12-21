@@ -314,6 +314,8 @@ test("usage totals include every page and unknown counts", async ({ page }) => {
     "105",
     "1,155",
     "336",
+    "525",
+    "50%",
     "21",
   ]);
 });
@@ -396,6 +398,8 @@ test("direct restore previews conflict before write", async ({ page }) => {
   await openPage(page, "Integrations");
   await button(page, "Preview restore").click();
   await expect(page.getByText(/File changed since backup/)).toBeVisible();
+  await expect(page.getByText(/Invalid TOML/)).toBeVisible();
+  await expect(page.getByText("File absent")).toHaveCount(0);
   page.once("dialog", (d) => d.accept());
   await button(page, "Back up and restore").click();
   expect(await calls(page, "codex")).toEqual([
@@ -432,6 +436,20 @@ test("request burst skips history on settings screen", async ({ page }) => {
   expect(await calls(page, "metrics")).toHaveLength(before);
 });
 
+test("request logs distinguish cache hits, misses and missing counts", async ({
+  page,
+}) => {
+  await desktop(page);
+  await openPage(page, "Request logs");
+  await expect(
+    page.getByRole("columnheader", { name: /Cached input/ }),
+  ).toBeVisible();
+  const rows = page.locator("tbody tr");
+  await expect(rows.nth(0)).toContainText("unsupported_call");
+  await expect(rows.nth(0).locator("td").last()).toHaveText("— / —");
+  await expect(rows.nth(1).locator("td").last()).toHaveText("0 / 0%");
+  await expect(rows.nth(2).locator("td").last()).toHaveText("8 / 72.7%");
+});
 test("usage shows reported tokens separately and marks missing usage", async ({
   page,
 }) => {
@@ -440,6 +458,8 @@ test("usage shows reported tokens separately and marks missing usage", async ({
   const summary = page.getByRole("region", { name: "Usage summary" });
   await expect(summary).toContainText("1,155");
   await expect(summary).toContainText("336");
+  await expect(summary).toContainText("525");
+  await expect(summary).toContainText("50%");
   await expect(summary).toContainText("21");
   await page.getByRole("searchbox").fill("absent");
   await expect(page.getByText("No matching requests")).toBeVisible();

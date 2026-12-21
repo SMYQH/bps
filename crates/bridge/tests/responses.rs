@@ -1005,6 +1005,45 @@ async fn eligible_alternate_completes_once_after_failed_handshake() {
     assert_eq!(rows[0].outcome, "ok");
 }
 #[tokio::test]
+async fn cache_keys_are_stable_per_account_and_output_errors_are_redacted() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (url, _, records) = server("", format!("http://{}", listener.local_addr().unwrap())).await;
+    let client = client("").unwrap();
+    let mut keys = Vec::new();
+    for key in ["private-key", "private-key", "different-key", ""] {
+        let send = client
+            .post(&url)
+            .json(&json!({"model":"restricted","input":"hi","stream":true,"prompt_cache_key":key}))
+            .send();
+        let upstream = async {
+            let mut ws = accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            let request = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let body: Value = serde_json::from_str(&request).unwrap();
+            let invalid = json!({"type":"response.output_item.added","item":{"type":"private_call","name":"private-name"}});
+            ws.send(Message::text(invalid.to_string())).await.unwrap();
+            body
+        };
+        let (response, body) = tokio::join!(send, upstream);
+        let text = response.unwrap().text().await.unwrap();
+        assert!(text.contains("invalid_output"));
+        assert!(!text.contains("private"));
+        assert!(!body.to_string().contains("private-key"));
+        keys.push(body["prompt_cache_key"].clone());
+    }
+    assert!(keys[0].is_string());
+    assert_eq!(keys[0], keys[1]);
+    assert_ne!(keys[0], keys[2]);
+    assert!(keys[3].is_null());
+    let rows = records.lock().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert!(rows
+        .iter()
+        .all(|r| r.outcome == "invalid_output/unsupported_call"));
+    assert!(!serde_json::to_string(&*rows).unwrap().contains("private"));
+}
+#[tokio::test]
 async fn rejected_grants_cannot_open_another_socket() {
     for event in [
         json!({"type":"error","code":"request_rejected"}),
@@ -1108,7 +1147,7 @@ async fn incomplete_preserves_response_and_usage() {
             server("", format!("http://{}", listener.local_addr().unwrap())).await;
         let response = json!({"id":"resp_1","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},
             "output":[{"type":"message","content":[{"type":"output_text","text":"partial"}]}],
-            "usage":{"input_tokens":11,"output_tokens":3}});
+            "usage":{"input_tokens":11,"input_tokens_details":{"cached_tokens":8},"output_tokens":3}});
         let event = json!({"type":"response.incomplete","response":response});
         let worker = tokio::spawn(async move {
             let mut ws = accept_async(listener.accept().await.unwrap().0)
@@ -1141,6 +1180,7 @@ async fn incomplete_preserves_response_and_usage() {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].outcome, "incomplete");
         assert_eq!((rows[0].input, rows[0].output), (Some(11), Some(3)));
+        assert_eq!(rows[0].cached_input, Some(8));
     }
 }
 
@@ -1206,6 +1246,7 @@ async fn disconnect_after_submit_is_final() {
         let rows = records.lock().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].input, success.then_some(17));
+        assert_eq!(rows[0].cached_input, None);
         assert!(!serde_json::to_string(&*rows)
             .unwrap()
             .contains("never-log-this"));
@@ -1227,10 +1268,14 @@ async fn installed_codex_roundtrip() {
         for event in [
             json!({"type":"response.created","response":{"id":"resp_1","output":[]}}),
             json!({"type":"response.output_item.done","output_index":0,"item":msg}),
-            json!({"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[msg]}}),
+            json!({"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[msg],
+                "usage":{"input_tokens":2000,"input_tokens_details":{"cached_tokens":1500},"output_tokens":4,"total_tokens":2004}}}),
         ] {
             ws.send(Message::text(event.to_string())).await.unwrap()
         }
+        assert!(v["prompt_cache_key"]
+            .as_str()
+            .is_some_and(|key| key.starts_with("bps-")));
     });
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -1291,7 +1336,12 @@ stream_max_retries=0
     );
     assert!(String::from_utf8_lossy(&result.stdout).contains("SYNTHETIC_OK"));
     worker.await.unwrap();
-    assert_eq!(records.lock().unwrap().len(), 1);
+    let rows = records.lock().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (rows[0].input, rows[0].cached_input),
+        (Some(2000), Some(1500))
+    );
 }
 
 #[tokio::test]

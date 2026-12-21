@@ -10,6 +10,7 @@ type Preview = {
   revision: string;
   restore: boolean;
   conflict: boolean;
+  invalid_current: boolean;
   removed_auth: boolean;
   same: boolean;
 };
@@ -107,8 +108,8 @@ export function Integrations({ s, run, error, t }: PageProps) {
             <>
               <div className="notice">
                 {t(
-                  "Last import opened · confirmation unknown",
-                  "上次导入已打开 · 确认状态未知",
+                  "Import sent to Windows · confirm in CC Switch",
+                  "导入请求已发送给 Windows，请在 CC Switch 中确认",
                 )}
                 <br />
                 {s.sent}
@@ -201,9 +202,14 @@ export function Integrations({ s, run, error, t }: PageProps) {
                   <div key={i}>
                     <h3>{i ? t("After", "更改后") : t("Before", "更改前")}</h3>
                     <pre>
-                      {x
-                        ? JSON.stringify(x, null, 2)
-                        : t("File absent", "文件不存在")}
+                      {!i && view.invalid_current
+                        ? t(
+                            "Invalid TOML. A copy will be saved before restoring.",
+                            "当前 TOML 语法错误。恢复前将备份原文件。",
+                          )
+                        : x
+                          ? JSON.stringify(x, null, 2)
+                          : t("File absent", "文件不存在")}
                     </pre>
                   </div>
                 ))}

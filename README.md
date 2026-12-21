@@ -30,6 +30,8 @@ The default browser uses its own network settings. Smarter GPT uses the configur
 - Credentials are plaintext JSON under `accounts`. The local key and upstream proxy live in `secrets.json`. The app restricts its data directory to the current Windows user. Copying that directory also copies credentials and full Codex configuration backups.
 - Installed data lives under `%LOCALAPPDATA%\com.smyqh.smarter-gpt\data`. The uninstaller's data removal option deletes this directory, including credentials and Codex backups. Earlier development builds used `%LOCALAPPDATA%\Smarter GPT`. No automatic migration runs. Portable data lives in `data` beside the executable. Start with an empty folder. Keep the `.smarter-gpt` marker and the instance lock with the data. Startup rejects unrelated nonempty directories. If a configured key is missing, restore `secrets.json` from your backup.
 - SQLite stores settings, account labels and request metadata. Logs expire after seven days. Clearing logs also clears token totals. Missing upstream usage stays unknown. Prompts, responses and session identifiers are excluded from request logs.
+- Cached input is included in input tokens. Hit rate divides the sum of reported cached tokens by the corresponding input tokens. Older rows and responses without cache counts show a dash and stay out of both sums. An explicit zero counts as a miss when input is positive.
+- The database upgrades to schema version 2 on first launch. Version 0.1.1 cannot open the upgraded database. Back up the data directory before upgrading if you need to roll back.
 - Paging through request logs pauses live updates. Select **Resume live** or change the filter to see new completions.
 - Import flat BPS OAuth files with a top-level `access_token`, as shown in [oauth.example.json](oauth.example.json). Codex login files, nested `tokens` and mismatched OAuth client IDs are rejected. A declared lifetime requires a fixed acquisition time or an absolute expiry.
 - Matching account identities or access tokens require replacement confirmation. If an import matches two saved accounts, resolve the conflict before importing. When files contain identical tokens, only the first account can use that token.
@@ -50,6 +52,8 @@ New sessions use smooth weighted round robin with weights from 1 to 100. The bri
 
 Existing sessions keep their account while eligible. Disabled, invalid, expired, cooling, full or model-ineligible accounts are skipped. A replacement becomes the preferred account. Each account defaults to four concurrent requests. The bridge can try another eligible account during the WebSocket handshake. It never retries after attempting to submit a generation.
 
+The bridge hashes a supplied `prompt_cache_key` with the selected account and model before sending it upstream. The upstream service decides whether to reuse input. Request logs show a fixed diagnostic category for rejected output, such as `invalid_output/unsupported_call`. The original event is never logged.
+
 Disabling and re-enabling an account preserves its remaining cooldown in the running app. Replacing its access token clears the old cooldown.
 
 After an upstream `request_rejected` error, the app blocks that access token in memory until exit. Other eligible tokens remain available for subsequent requests. If only rejected tokens qualify, the bridge returns HTTP 409 without opening a WebSocket.
@@ -69,6 +73,8 @@ Structured answers are validated as a single JSON value across all final message
 Direct mode previews the managed settings in `CODEX_HOME/config.toml` or the user's `.codex/config.toml`. Confirm to save a full backup, update the dedicated `smarter_gpt` provider and select the default model. Restore also replaces the entire file. Review conflict warnings first. With local authentication enabled, supply `SMARTER_GPT_API_KEY` to the Codex process. Restart Codex after applying changes.
 
 Each configuration path has its own restore point. The preview warns when applying settings will remove an existing auth command, bearer token, Authorization headers or an OpenAI login requirement from `smarter_gpt`. The backup retains those settings. Other custom fields and comments are preserved. Restore rejects malformed records and backups from other paths. Older backups without a path remain in `backups` for manual recovery.
+
+If the current TOML has syntax errors, **Preview restore** still works. Restoring saves the damaged file in `backups` for manual recovery and keeps the valid restore point selected.
 
 CC Switch mode disables direct writes. Confirm that the provider is absent before importing. Complete confirmation and selection inside CC Switch. The deep link carries a placeholder. Enter any required local key directly in CC Switch. The [provider importer](https://github.com/farion1231/cc-switch/blob/main/src-tauri/src/deeplink/provider.rs) generates a new Codex provider ID. Edit existing entries there to update them. Reset the import guard only after cancellation or removal.
 

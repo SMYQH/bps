@@ -40,6 +40,7 @@ export type Row = {
   at: number;
   first_ms: number | null;
   input: number | null;
+  cached_input: number | null;
   output: number | null;
   ms: number;
   outcome: string;

@@ -108,6 +108,10 @@ export const errors: Record<string, [string, string]> = {
     "Could not update Windows startup settings.",
     "无法修改 Windows 启动设置。",
   ],
+  cc_launch_failed: [
+    "Windows could not open the import link. Check CC Switch registration and retry.",
+    "Windows 无法打开导入链接。请检查 CC Switch 协议注册后重试。",
+  ],
   cc_managed: [
     "Check provider mode and import status.",
     "请检查供应商模式和导入状态。",

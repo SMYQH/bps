@@ -81,10 +81,21 @@ impl Store {
     pub fn record(&self, s: &Summary) -> Result<()> {
         self.db
             .execute(
-                "INSERT OR IGNORE INTO requests VALUES(?,?,?,?,?,?,?,?,?,?)",
+                "INSERT OR IGNORE INTO requests
+                 (id,at,account,model,outcome,ms,first_ms,input,output,test,cached_input)
+                 VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                 rusqlite::params![
-                    s.id, s.at, s.account, s.model, s.outcome, s.ms, s.first_ms, s.input, s.output,
-                    s.test
+                    s.id,
+                    s.at,
+                    s.account,
+                    s.model,
+                    s.outcome,
+                    s.ms,
+                    s.first_ms,
+                    s.input,
+                    s.output,
+                    s.test,
+                    s.cached_input
                 ],
             )
             .map_err(|_| IO)?;

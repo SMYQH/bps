@@ -160,11 +160,19 @@ impl Store {
         let version: i32 = db
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(|_| IO)?;
-        if version > 1 {
+        if !(0..=2).contains(&version) {
             return Err(IO);
         }
-        db.execute_batch(include_str!("../migrations/001_init.sql"))
+        db.execute_batch("PRAGMA foreign_keys = ON")
             .map_err(|_| IO)?;
+        if version == 0 {
+            db.execute_batch(include_str!("../migrations/001_init.sql"))
+                .map_err(|_| IO)?;
+        }
+        if version < 2 {
+            db.execute_batch(include_str!("../migrations/002_cached_input.sql"))
+                .map_err(|_| IO)?;
+        }
         // An interrupted exchange may have already rotated the refresh token.
         db.execute(
             "UPDATE settings SET value='failed' WHERE key LIKE 'refresh:%' AND value='pending'",

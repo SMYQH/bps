@@ -13,6 +13,7 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as V};
+use sha2::{Digest, Sha256};
 use std::{convert::Infallible, sync::Arc};
 use tokio::{
     sync::mpsc,
@@ -44,6 +45,7 @@ pub struct Summary {
     pub ms: i64,
     pub first_ms: Option<i64>,
     pub input: Option<i64>,
+    pub cached_input: Option<i64>,
     pub output: Option<i64>,
     pub test: bool,
 }
@@ -178,6 +180,17 @@ fn error(status: u16, message: &str) -> Response {
 fn header<'a>(h: &'a HeaderMap, key: &str) -> Option<&'a str> {
     h.get(key)?.to_str().ok()
 }
+fn scoped_cache_key(account: &str, model: &str, key: &str) -> String {
+    let scope = serde_json::to_vec(&(account, model, key)).unwrap();
+    let digest = format!("{:x}", Sha256::digest(scope));
+    format!("bps-{}", &digest[..32])
+}
+#[test]
+fn prompt_cache_keys_are_isolated_by_account_and_model() {
+    let key = scoped_cache_key("a", "m", "key");
+    assert_ne!(key, scoped_cache_key("b", "m", "key"));
+    assert_ne!(key, scoped_cache_key("a", "n", "key"));
+}
 async fn respond(State(b): State<Bridge>, h: HeaderMap, request: Request) -> Response {
     let host = header(&h, "host")
         .unwrap_or_default()
@@ -208,7 +221,7 @@ async fn respond(State(b): State<Bridge>, h: HeaderMap, request: Request) -> Res
     else {
         return error(400, "unknown_model");
     };
-    let q = match prepare(&src, &model.id, &model.effort) {
+    let mut q = match prepare(&src, &model.id, &model.effort) {
         Ok(q) => q,
         Err(e) => return error(400, e),
     };
@@ -304,6 +317,13 @@ async fn respond(State(b): State<Bridge>, h: HeaderMap, request: Request) -> Res
             }
         }
     };
+    // A failed handshake may have changed the selected account.
+    if let Some(key) = src["prompt_cache_key"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+    {
+        q.body["prompt_cache_key"] = json!(scoped_cache_key(&run.lease.id, &model.id, key));
+    }
     let (tx, mut rx) = mpsc::channel::<V>(16);
     tokio::spawn(async move {
         let result = tokio::select! {
@@ -313,6 +333,7 @@ async fn respond(State(b): State<Bridge>, h: HeaderMap, request: Request) -> Res
         };
         if let Err(reason) = result {
             run.row.outcome = reason.into();
+            let reason = Prepared::client_error(reason);
             let code = if reason == "limited" {
                 "rate_limit_exceeded"
             } else {
@@ -479,6 +500,9 @@ async fn pump(
         if run.upstream_terminal {
             let usage = &v["response"]["usage"];
             run.row.input = usage["input_tokens"].as_i64();
+            run.row.cached_input = usage["input_tokens_details"]["cached_tokens"]
+                .as_i64()
+                .filter(|&n| n >= 0 && run.row.input.is_some_and(|input| n <= input));
             run.row.output = usage["output_tokens"].as_i64();
         }
         let errors = [&v["response"]["error"], &v["error"], &v];
@@ -512,7 +536,7 @@ async fn pump(
                 .find_map(|err| public_code(err["code"].as_str()?));
             return Err(code.unwrap_or("upstream_failed"));
         }
-        for event in q.translate(v)? {
+        for event in q.translate_detailed(v)? {
             if event["type"]
                 .as_str()
                 .is_some_and(|s| s.ends_with(".delta"))

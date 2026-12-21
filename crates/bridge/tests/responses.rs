@@ -706,6 +706,57 @@ async fn local_key_optional() {
         cancel.cancel();
     }
 }
+#[tokio::test]
+async fn models_list_respects_local_access_and_exposes_only_configured_models() {
+    for key in ["", "test"] {
+        let (url, cancel, records) = server(key, "http://127.0.0.1:1".into()).await;
+        let url = url.replace("/responses", "/models");
+        let c = client("").unwrap();
+        let get = || c.get(&url).bearer_auth(key);
+        if !key.is_empty() {
+            assert_eq!(c.get(&url).send().await.unwrap().status(), 401);
+            assert_eq!(
+                c.get(&url)
+                    .bearer_auth("wrong")
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                401
+            );
+        }
+        for (name, value) in [
+            ("host", "other.net"),
+            ("origin", "https://other.net"),
+            ("sec-fetch-site", "same-origin"),
+        ] {
+            assert_eq!(
+                get().header(name, value).send().await.unwrap().status(),
+                403
+            );
+        }
+        let response = if key.is_empty() { c.get(&url) } else { get() }
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let list = response.json::<Value>().await.unwrap();
+        assert_eq!(list["object"], "list");
+        let models = list["data"].as_array().unwrap();
+        assert_eq!(models.len(), 2);
+        for (entry, id) in models.iter().zip(["m", "restricted"]) {
+            assert_eq!(entry["id"], id);
+            assert_eq!(entry["object"], "model");
+            assert!(entry["created"].is_i64());
+            assert!(entry["owned_by"].is_string());
+            assert!(entry.get("accounts").is_none());
+            assert!(entry.get("effort").is_none());
+        }
+        assert!(records.lock().unwrap().is_empty());
+        cancel.cancel();
+        assert_eq!(get().send().await.unwrap().status(), 503);
+    }
+}
 async fn server(
     key: &str,
     endpoint: String,

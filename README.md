@@ -12,6 +12,8 @@ Install the NSIS package or extract the entire portable ZIP into a writable dire
 4. Select **Start proxy**. The default endpoint is `POST http://127.0.0.1:8790/v1/responses`. Use `http://127.0.0.1:8790/v1` as the client base URL.
 5. Configure **Integrations**. Use **API test** to send a real prompt only when ready to consume account usage.
 
+`GET /v1/models` lists the configured model IDs in order, with the default first. It uses the same local access checks and optional Bearer key as `POST /v1/responses`. Listing models does not contact BPS, check account eligibility or consume generation quota.
+
 The proxy starts manually and reloads account files on each start. Closing the window keeps it in the tray. Exit from the tray or sidebar. During active requests you can wait up to 180 seconds, cancel requests or abandon the operation. Cancellation cannot undo upstream usage.
 
 ## Browser sign-in

@@ -7,7 +7,7 @@ use axum::{
     extract::{DefaultBodyLimit, FromRequest, Request, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
     Json, Router,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -65,6 +65,7 @@ pub struct Bridge {
 impl Bridge {
     pub fn router(self) -> Router {
         Router::new()
+            .route("/v1/models", get(list_models))
             .route("/v1/responses", post(respond))
             .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
             .with_state(self)
@@ -191,8 +192,8 @@ fn prompt_cache_keys_are_isolated_by_account_and_model() {
     assert_ne!(key, scoped_cache_key("b", "m", "key"));
     assert_ne!(key, scoped_cache_key("a", "n", "key"));
 }
-async fn respond(State(b): State<Bridge>, h: HeaderMap, request: Request) -> Response {
-    let host = header(&h, "host")
+fn access_error(b: &Bridge, h: &HeaderMap) -> Option<Response> {
+    let host = header(h, "host")
         .unwrap_or_default()
         .split(':')
         .next()
@@ -201,10 +202,29 @@ async fn respond(State(b): State<Bridge>, h: HeaderMap, request: Request) -> Res
         || h.contains_key("origin")
         || h.contains_key("sec-fetch-site")
     {
-        return error(403, "local_only");
+        return Some(error(403, "local_only"));
     }
-    if !b.key.is_empty() && header(&h, "authorization") != Some(&format!("Bearer {}", b.key)) {
-        return error(401, "invalid_key");
+    if !b.key.is_empty() && header(h, "authorization") != Some(&format!("Bearer {}", b.key)) {
+        return Some(error(401, "invalid_key"));
+    }
+    b.cancel.is_cancelled().then(|| error(503, "stopped"))
+}
+
+async fn list_models(State(b): State<Bridge>, h: HeaderMap) -> Response {
+    if let Some(response) = access_error(&b, &h) {
+        return response;
+    }
+    let data: Vec<_> = b
+        .models
+        .iter()
+        .map(|model| json!({"id":model.id,"object":"model","created":0,"owned_by":"smarter-gpt"}))
+        .collect();
+    Json(json!({"object":"list","data":data})).into_response()
+}
+
+async fn respond(State(b): State<Bridge>, h: HeaderMap, request: Request) -> Response {
+    if let Some(response) = access_error(&b, &h) {
+        return response;
     }
     let src = tokio::select! {
         _ = b.cancel.cancelled() => return error(503, "stopped"),

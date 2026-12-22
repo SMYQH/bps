@@ -139,6 +139,29 @@ pub struct Store {
     pub dir: PathBuf,
     _lock: fs::File,
 }
+
+// Decode old failures once so filtering works without reading large bodies on every refresh.
+fn backfill_handshake_outcomes(db: &Connection) -> rusqlite::Result<()> {
+    let tx = db.unchecked_transaction()?;
+    let updates = tx
+        .prepare(
+            "SELECT r.id, e.detail FROM requests r
+             LEFT JOIN request_errors e ON e.request_id=r.id WHERE r.outcome='handshake'",
+        )?
+        .query_map([], |row| {
+            let detail: Option<String> = row.get(1)?;
+            let raw = detail.as_deref().unwrap_or_default();
+            let last = raw.rfind("\n\nHTTP ").map_or(0, |i| i + 2);
+            let outcome = bridge::handshake_outcome(&raw[last..]);
+            Ok((row.get::<_, String>(0)?, outcome))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, outcome) in updates {
+        tx.execute("UPDATE requests SET outcome=? WHERE id=?", [outcome, id])?;
+    }
+    tx.commit()
+}
+
 impl Store {
     pub fn open(dir: PathBuf) -> Result<Self> {
         secure(&dir)?;
@@ -173,6 +196,15 @@ impl Store {
             db.execute_batch(include_str!("../migrations/002_cached_input.sql"))
                 .map_err(|_| IO)?;
         }
+        // Keep large error payloads out of frequent metrics queries and legacy request rows.
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS request_errors(
+            request_id TEXT PRIMARY KEY REFERENCES requests(id) ON DELETE CASCADE,
+            detail TEXT NOT NULL
+        )",
+        )
+        .map_err(|_| IO)?;
+        backfill_handshake_outcomes(&db).map_err(|_| IO)?;
         // An interrupted exchange may have already rotated the refresh token.
         db.execute(
             "UPDATE settings SET value='failed' WHERE key LIKE 'refresh:%' AND value='pending'",

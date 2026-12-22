@@ -4,6 +4,7 @@ compile_error!("Smarter GPT targets Windows x64 only");
 mod accounts;
 mod integrations;
 mod metrics;
+mod playground;
 mod service;
 mod storage;
 #[cfg(test)]
@@ -147,9 +148,10 @@ fn main() {
             stop_bridge,
             save,
             metrics,
+            upstream_error,
             clear_logs,
             cancel_test,
-            playground,
+            playground::playground,
             login,
             open_login_link,
             submit_login_link,

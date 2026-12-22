@@ -100,7 +100,8 @@ impl Store {
         Ok(cfg)
     }
     pub fn record(&self, s: &Summary) -> Result<()> {
-        self.db
+        let tx = self.db.unchecked_transaction().map_err(|_| IO)?;
+        let inserted = tx
             .execute(
                 "INSERT OR IGNORE INTO requests
                  (id,at,account,model,outcome,ms,first_ms,input,output,test,cached_input)
@@ -120,7 +121,24 @@ impl Store {
                 ],
             )
             .map_err(|_| IO)?;
+        if let (1, Some(detail)) = (inserted, &s.upstream_error) {
+            tx.execute(
+                "INSERT INTO request_errors(request_id,detail) VALUES(?,?)",
+                [&s.id, detail],
+            )
+            .map_err(|_| IO)?;
+        }
+        tx.commit().map_err(|_| IO)?;
         self.prune()
+    }
+    pub fn upstream_error(&self, id: &str) -> Result<String> {
+        self.db
+            .query_row(
+                "SELECT detail FROM request_errors WHERE request_id=?",
+                [id],
+                |r| r.get(0),
+            )
+            .map_err(|_| IO)
     }
     pub fn prune(&self) -> Result<()> {
         self.db
@@ -152,7 +170,7 @@ pub struct Desktop {
     pub pool: Pool,
     pub service: tokio::sync::Mutex<Service>,
     pub portable: bool,
-    pub test_id: String,
+    pub capture: bridge::TestCapture,
     pub testing: Mutex<Option<CancellationToken>>,
     pub login: Mutex<Option<accounts::Login>>,
     pub pending: Mutex<Option<(Value, String)>>,
@@ -166,7 +184,7 @@ impl Desktop {
             pool: Pool::default(),
             service: Default::default(),
             portable,
-            test_id: bridge::random_id(),
+            capture: Default::default(),
             testing: Mutex::new(None),
             login: Mutex::new(None),
             pending: Mutex::new(None),
@@ -219,7 +237,7 @@ impl Desktop {
             limit: cfg.limit,
             models: cfg.models,
             cancel: cancel.clone(),
-            test_id: self.test_id.clone(),
+            capture: self.capture.clone(),
             report: Arc::new(move |row| {
                 let saved = logs.lock().unwrap().record(&row);
                 if let Some(app) = &events {
@@ -353,6 +371,12 @@ pub async fn save(
     store.set("config", &serde_json::to_string(&config).map_err(|_| IO)?)
 }
 #[tauri::command]
+pub async fn upstream_error(d: State<'_, Desktop>, id: String) -> Result<String> {
+    let store = d.store.lock().unwrap();
+    store.prune()?;
+    store.upstream_error(&id)
+}
+#[tauri::command]
 pub fn clear_logs(d: State<Desktop>) -> Result<()> {
     d.store
         .lock()
@@ -367,65 +391,6 @@ pub fn cancel_test(d: State<Desktop>) {
     if let Some(t) = d.testing.lock().unwrap().as_ref() {
         t.cancel()
     }
-}
-#[tauri::command]
-pub async fn playground(
-    app: tauri::AppHandle,
-    d: State<'_, Desktop>,
-    model: String,
-    prompt: String,
-) -> Result<()> {
-    if !d.service.lock().await.running() {
-        return Err("start_first");
-    }
-    let token = CancellationToken::new();
-    {
-        let mut slot = d.testing.lock().unwrap();
-        if slot.is_some() {
-            return Err("busy");
-        }
-        *slot = Some(token.clone());
-    }
-    let run = async {
-        let (port, key) = {
-            let s = d.store.lock().unwrap();
-            (s.config()?.port, s.secrets()?.key)
-        };
-        let mut r = bridge::client("")?
-            .post(format!("http://127.0.0.1:{port}/v1/responses"))
-            .header("x-smarter-test", &d.test_id);
-        if !key.is_empty() {
-            r = r.bearer_auth(key)
-        }
-        let mut res = r
-            .json(&json!({"model":model,"input":prompt,"stream":true}))
-            .send()
-            .await
-            .map_err(|_| "test_failed")?;
-        if !res.status().is_success() {
-            return Err("test_failed");
-        }
-        let mut pending = Vec::new();
-        while let Some(chunk) = res.chunk().await.map_err(|_| "test_failed")? {
-            pending.extend_from_slice(&chunk);
-            while let Some(end) = pending.iter().position(|x| *x == b'\n') {
-                let line: Vec<_> = pending.drain(..=end).collect();
-                if let Some(raw) = line.strip_prefix(b"data: ") {
-                    let v: Value = serde_json::from_slice(raw).map_err(|_| "test_failed")?;
-                    if v["type"] == "response.output_text.delta" {
-                        let _ = app.emit_to("main", "delta", &v["delta"]);
-                    }
-                    if v["type"] == "response.completed" {
-                        return Ok(());
-                    }
-                }
-            }
-        }
-        Err("test_failed")
-    };
-    let result = tokio::select! {_=token.cancelled()=>Ok(()),r=run=>r};
-    *d.testing.lock().unwrap() = None;
-    result
 }
 
 #[cfg(test)]

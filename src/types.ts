@@ -44,6 +44,7 @@ export type Row = {
   output: number | null;
   ms: number;
   outcome: string;
+  has_upstream_error: boolean;
   test: boolean;
 };
 export type Lang = (en: string, zh: string) => string;

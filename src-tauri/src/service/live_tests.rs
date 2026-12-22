@@ -97,7 +97,7 @@ async fn roundtrip(source: &str) {
             .unwrap()
             .post(format!("http://127.0.0.1:{port}/v1/responses"))
             .bearer_auth(key)
-            .header("x-smarter-test", &desktop.test_id)
+            .header("x-smarter-test", desktop.capture.begin().0)
             .timeout(Duration::from_secs(240))
             .json(&json!({"input":"Reply with OK only.","reasoning":{"effort":"low"}}))
             .send()

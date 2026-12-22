@@ -59,7 +59,7 @@ export async function desktop(page: Page, options: Scenario = {}) {
       sent: null,
       backup: true,
       portable: true,
-      version: "0.1.7",
+      version: "0.2.0",
       dir: "C:/Users/Developer/Documents/Smarter GPT/data",
       autostart: false,
       status: { abc123: [0, 0, false] },
@@ -104,6 +104,7 @@ export async function desktop(page: Page, options: Scenario = {}) {
       ? []
       : Array.from({ length: 105 }, (_, i) => ({
           id: "id" + i,
+          has_upstream_error: i === 5,
           at: now - i * 11000,
           account: "abc123",
           model: i === 104 ? "archived-model" : model,
@@ -112,9 +113,11 @@ export async function desktop(page: Page, options: Scenario = {}) {
           outcome:
             i === 0
               ? "invalid_output/unsupported_call"
-              : i % 5
-                ? "ok"
-                : "incomplete",
+              : i === 5
+                ? "HTTP 401 token_revoked"
+                : i % 5
+                  ? "ok"
+                  : "incomplete",
           input: 11,
           cached_input: i === 0 ? null : i === 1 ? 0 : 8,
           output: i % 5 ? 4 : null,
@@ -128,6 +131,7 @@ export async function desktop(page: Page, options: Scenario = {}) {
       });
     };
     let finishLogin: ((v: null) => void) | undefined;
+    let finishTest: (() => void) | undefined;
     const calls: { name: string; args: Record<string, unknown> }[] = [];
     Object.assign(window, {
       calls,
@@ -154,6 +158,9 @@ export async function desktop(page: Page, options: Scenario = {}) {
               return structuredClone(s);
             case "check_update":
               return update ?? null;
+            case "upstream_error":
+              if (args.id !== "id5") throw "wrong request";
+              return 'HTTP 401\n{"error":{"code":"token_revoked","message":"private <b>secret</b>"}}\n';
             case "metrics": {
               const q = args.query;
               const snapshot = q.snapshot ?? rows.length;
@@ -254,9 +261,34 @@ export async function desktop(page: Page, options: Scenario = {}) {
                 s.defaultProxy = args.proxy === "http://127.0.0.1:10808";
               }
               return;
-            case "playground":
-              emit("delta", "Hello ");
-              emit("delta", "world");
+            case "playground": {
+              const failed = args.prompt === "fail";
+              const cancelled = args.prompt === "cancel";
+              if (!failed) emit("delta", "Hello ");
+              if (cancelled)
+                await new Promise<void>((resolve) => {
+                  finishTest = resolve;
+                });
+              if (!failed && !cancelled) emit("delta", "world");
+              return {
+                status: failed
+                  ? "failed"
+                  : cancelled
+                    ? "cancelled"
+                    : "completed",
+                text: failed ? "" : cancelled ? "Hello " : "Hello world",
+                request: "POST /v1/responses HTTP/1.1\r\n\r\n" + args.prompt,
+                response: failed
+                  ? "HTTP/1.1 409 Conflict\r\n\r\nrequest_rejected"
+                  : "HTTP/1.1 200 OK\r\n\r\ndata: partial\n\ndata: completed\n\n",
+                upstream: {
+                  request: "ws " + args.prompt,
+                  response: "raw frame 1\nraw frame 2",
+                },
+              };
+            }
+            case "cancel_test":
+              finishTest?.();
               return;
             case "integration":
               if (["direct", "cc"].includes(args.action)) s.mode = args.action;

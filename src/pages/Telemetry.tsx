@@ -372,8 +372,22 @@ function Table({
   s,
   rows,
   t,
+  error,
   filtered,
 }: PageProps & { rows: Row[]; filtered?: boolean }) {
+  const modal = useRef<HTMLDialogElement>(null);
+  const [detail, setDetail] = useState("");
+  const [copied, setCopied] = useState(false);
+  async function showError(id: string) {
+    try {
+      const raw = await invoke<string>("upstream_error", { id });
+      setDetail(raw);
+      setCopied(false);
+      modal.current?.showModal();
+    } catch (e) {
+      error(e);
+    }
+  }
   if (!rows.length)
     return (
       <div className="empty small">
@@ -417,12 +431,26 @@ function Table({
                 {r.test && <span className="tag">{t("Test", "测试")}</span>}
               </td>
               <td>
-                <span
-                  title={r.outcome}
-                  className={"tag " + (r.outcome === "ok" ? "good" : "bad")}
-                >
-                  {r.outcome.split("/")[0]}
-                </span>
+                {r.has_upstream_error ? (
+                  <button
+                    className={"tag " + (r.outcome === "ok" ? "good" : "bad")}
+                    title={t(
+                      "View original upstream error",
+                      "查看上游原始错误",
+                    )}
+                    aria-haspopup="dialog"
+                    onClick={() => void showError(r.id)}
+                  >
+                    {r.outcome.split("/")[0]}
+                  </button>
+                ) : (
+                  <span
+                    title={r.outcome}
+                    className={"tag " + (r.outcome === "ok" ? "good" : "bad")}
+                  >
+                    {r.outcome.split("/")[0]}
+                  </span>
+                )}
                 {r.outcome.includes("/") && (
                   <small className="block">{r.outcome.split("/")[1]}</small>
                 )}
@@ -440,6 +468,43 @@ function Table({
           ))}
         </tbody>
       </table>
+      <dialog
+        ref={modal}
+        className="error-detail"
+        aria-labelledby="error-title"
+        onClose={() => setDetail("")}
+      >
+        <section>
+          <div className="line spread">
+            <h2 id="error-title">
+              {t("Original upstream error", "上游原始错误")}
+            </h2>
+            <Button size="sm" onClick={() => modal.current?.close()}>
+              {t("Close", "关闭")}
+            </Button>
+          </div>
+          <p>
+            {t(
+              "Unredacted. Check for sensitive data before sharing.",
+              "内容未经脱敏，分享前请检查敏感信息。",
+            )}
+          </p>
+          <pre>{detail}</pre>
+          <Button
+            size="sm"
+            className="mt-3"
+            onClick={() =>
+              navigator.clipboard
+                .writeText(detail)
+                .then(() => setCopied(true))
+                .catch(error)
+            }
+          >
+            <Copy />
+            {copied ? t("Copied", "已复制") : t("Copy error", "复制错误详情")}
+          </Button>
+        </section>
+      </dialog>
     </div>
   );
 }
@@ -575,8 +640,8 @@ export function History(props: PageProps & { usage: boolean }) {
               "未缓存输入和命中率仅统计上游报告缓存数量的请求。费用按标准 API Token 单价估算（USD）。* 表示未计入用量或单价未知的请求。横线表示未知。",
             )
           : t(
-              "Metadata retained for 7 days. Prompts and responses are excluded.",
-              "元数据保留 7 天，不保存提示词和响应内容。",
+              "Logs include unredacted upstream errors for 7 days. Click an underlined result to view details.",
+              "日志保留 7 天，包含未经脱敏的上游错误。点击带下划线的结果查看详情。",
             )}
       </p>
       {usage && (

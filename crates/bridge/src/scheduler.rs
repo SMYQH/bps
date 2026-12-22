@@ -1,6 +1,6 @@
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -20,15 +20,18 @@ struct State {
     active: HashMap<String, usize>,
     scores: HashMap<String, i64>,
     cooldown: HashMap<String, HashMap<[u8; 32], Instant>>,
-    rejected: HashSet<[u8; 32]>,
+    rejected: HashMap<[u8; 32], Instant>,
     sticky: HashMap<String, (String, Instant)>,
 }
 impl State {
-    fn rejected(&self, token: &str) -> bool {
-        !self.rejected.is_empty()
-            && self
-                .rejected
-                .contains(&<[u8; 32]>::from(Sha256::digest(token)))
+    fn rejected_until(&self, token: &str, now: Instant) -> Option<Instant> {
+        if self.rejected.is_empty() {
+            return None;
+        }
+        self.rejected
+            .get(&<[u8; 32]>::from(Sha256::digest(token)))
+            .copied()
+            .filter(|until| *until > now)
     }
     fn cooldown_until(&self, route: &Route) -> Option<Instant> {
         let grants = self.cooldown.get(&route.id)?;
@@ -67,20 +70,19 @@ impl Pool {
     }
     pub fn status(&self) -> HashMap<String, (usize, u64, bool)> {
         let s = self.0.lock().unwrap();
+        let now = Instant::now();
         s.routes
             .iter()
             .map(|r| {
+                let rejection = s.rejected_until(&r.token, now);
                 (
                     r.id.clone(),
                     (
                         s.active.get(&r.id).copied().unwrap_or(0),
-                        s.cooldown_until(r).map_or(0, |until| {
-                            until
-                                .saturating_duration_since(Instant::now())
-                                .as_secs_f64()
-                                .ceil() as u64
+                        s.cooldown_until(r).max(rejection).map_or(0, |until| {
+                            until.saturating_duration_since(now).as_secs_f64().ceil() as u64
                         }),
-                        s.rejected(&r.token),
+                        rejection.is_some(),
                     ),
                 )
             })
@@ -118,7 +120,7 @@ impl Pool {
                 {
                     return false;
                 }
-                if s.rejected(&r.token) {
+                if s.rejected_until(&r.token, now).is_some() {
                     if error == 503 {
                         error = 409;
                     }
@@ -171,16 +173,28 @@ impl Pool {
     }
 }
 impl Lease {
-    pub(crate) fn reject(&self) {
+    pub(crate) fn reject(&self, retry: Option<u64>) {
+        let mut state = self.pool.0.lock().unwrap();
+        let now = Instant::now();
+        state.rejected.retain(|_, until| *until > now);
+        let seconds = retry
+            .filter(|&n| n > 0)
+            .unwrap_or(60)
+            .min(MAX_RETRY_AFTER_SECONDS);
+        let until = now + Duration::from_secs(seconds);
+        state
+            .rejected
+            .entry(Sha256::digest(&self.token).into())
+            .and_modify(|deadline| *deadline = (*deadline).max(until))
+            .or_insert(until);
+    }
+    pub(crate) fn rejected(&self) -> bool {
         self.pool
             .0
             .lock()
             .unwrap()
-            .rejected
-            .insert(Sha256::digest(&self.token).into());
-    }
-    pub(crate) fn rejected(&self) -> bool {
-        self.pool.0.lock().unwrap().rejected(&self.token)
+            .rejected_until(&self.token, Instant::now())
+            .is_some()
     }
 
     // A late response can cool only its own grant. Only reservation changes bindings.
@@ -234,15 +248,16 @@ mod tests {
         let allowed = ["one".to_string()];
         let lease = pool.reserve(Some("thread"), &allowed, 4).unwrap();
         let concurrent = pool.reserve(Some("thread"), &[], 4).unwrap();
-        lease.reject();
+        lease.reject(None);
         assert!(concurrent.rejected());
         assert!(pool.status()["one"].2);
+        assert!((59..=60).contains(&pool.status()["one"].1));
         assert_eq!(pool.reserve(Some("thread"), &[], 4).unwrap().id, "two");
         pool.replace(vec![second.clone()]);
         pool.replace(vec![first, second]);
         assert_eq!(pool.reserve(None, &allowed, 4).err(), Some(409));
         pool.replace(vec![route("one", "new")]);
-        lease.reject();
+        lease.reject(None);
         assert!(!pool.status()["one"].2);
         assert_eq!(pool.reserve(None, &allowed, 4).unwrap().token, "new");
     }

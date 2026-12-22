@@ -1,11 +1,9 @@
 import { useState } from "react";
-import { listen } from "@tauri-apps/api/event";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { Button } from "../components/ui/button";
 import {
   available,
   expired,
-  base,
   type PageProps,
   type Account,
   type Model,
@@ -23,8 +21,6 @@ import {
   Save,
   Star,
   Trash2,
-  Play,
-  Square,
   Settings2,
 } from "lucide-react";
 
@@ -54,7 +50,10 @@ function AccountRow({ a, s, run, t }: PageProps & { a: Account }) {
                   : !a.enabled
                     ? t("Disabled", "停用")
                     : rejected
-                      ? t("Request rejected", "请求被拒绝")
+                      ? t("Request rejected", "请求被拒绝") +
+                        " · " +
+                        cool +
+                        " s"
                       : cool
                         ? cool + " s"
                         : used + " / " + s.config.limit}
@@ -521,101 +520,6 @@ export function Models({ s, t, run }: PageProps) {
           <small>{t("Stop proxy to save.", "请停止代理后保存。")}</small>
         )}
       </div>
-    </>
-  );
-}
-export function Playground({ s, t, run, error }: PageProps) {
-  const [prompt, set] = useState(""),
-    [output, write] = useState(""),
-    [selected, choose] = useState(s.config.models[0].id),
-    [busy, pending] = useState(false);
-  const model = s.config.models.some((m) => m.id === selected)
-    ? selected
-    : s.config.models[0].id;
-  async function send() {
-    if (
-      !confirm(
-        t(
-          "Send this prompt upstream? This consumes account usage.",
-          "向上游发送此提示词？这将消耗账号用量。",
-        ),
-      )
-    )
-      return;
-    pending(true);
-    write("");
-    const off = await listen<string>("delta", (e) =>
-      write((prev) => prev + e.payload),
-    );
-    try {
-      await invoke("playground", { prompt, model });
-    } catch (e) {
-      error(e);
-    } finally {
-      off();
-      pending(false);
-    }
-  }
-  return (
-    <>
-      <section>
-        <div className="line spread wrap">
-          <code>POST {base(s)}/responses</code>
-          <select
-            aria-label={t("Test model", "测试模型")}
-            value={model}
-            onChange={(e) => choose(e.target.value)}
-          >
-            {s.config.models.map((m) => (
-              <option key={m.id}>{m.id}</option>
-            ))}
-          </select>
-        </div>
-        <textarea
-          aria-label={t("Prompt", "提示词")}
-          rows={6}
-          placeholder={t("Enter a prompt", "输入提示词")}
-          value={prompt}
-          onChange={(e) => set(e.target.value)}
-        />
-        <div className="line">
-          {busy ? (
-            <Button onClick={() => run("cancel_test")}>
-              <Square />
-              {t("Cancel", "取消")}
-            </Button>
-          ) : (
-            <Button
-              variant="default"
-              disabled={!s.running || !prompt.trim()}
-              onClick={send}
-            >
-              <Play />
-              {t("Send request", "发送请求")}
-            </Button>
-          )}
-          <small>
-            {s.running
-              ? t(
-                  "Uses the active proxy and account pool.",
-                  "使用当前代理与账号池。",
-                )
-              : t("Start the proxy to test.", "请先启动代理。")}
-          </small>
-        </div>
-      </section>
-      <section>
-        <h2>{t("Streaming output", "流式输出")}</h2>
-        <pre className="output">
-          {output ||
-            (busy
-              ? "…"
-              : t(
-                  "Send a request to see the response here.",
-                  "发送请求后，响应将显示在这里。",
-                ))}
-        </pre>
-      </section>
     </>
   );
 }

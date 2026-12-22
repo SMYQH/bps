@@ -128,7 +128,8 @@ impl Store {
             "AND r.rowid <= ?"
         };
         args.extend([&limit as &dyn rusqlite::ToSql, &q.offset]);
-        let mut stmt = self.db.prepare(&format!("SELECT r.id,r.at,r.account,r.model,r.outcome,r.ms,r.first_ms,r.input,r.output,r.test,r.cached_input
+        let mut stmt = self.db.prepare(&format!("SELECT r.id,r.at,r.account,r.model,r.outcome,r.ms,r.first_ms,r.input,r.output,r.test,r.cached_input,
+            EXISTS(SELECT 1 FROM request_errors WHERE request_id=r.id)
             {filter} {boundary} ORDER BY r.at DESC, r.rowid DESC LIMIT ? OFFSET ?")).map_err(|_| IO)?;
         result.rows = stmt
             .query_map(args.as_slice(), |r| {
@@ -144,6 +145,8 @@ impl Store {
                     output: r.get(8)?,
                     test: r.get(9)?,
                     cached_input: r.get(10)?,
+                    has_upstream_error: r.get(11)?,
+                    upstream_error: None,
                 })
             })
             .map_err(|_| IO)?
@@ -180,6 +183,37 @@ pub async fn metrics(d: State<'_, Desktop>, query: Query) -> Result<Metrics> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_handshake_codes_are_visible_and_searchable_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path().into()).unwrap();
+        let raw = "HTTP 403\nprivate\n\nHTTP 401\n{\"error\":{\"code\":\"token_revoked\"}}";
+        for outcome in ["handshake", "ok"] {
+            s.record(&Summary {
+                id: outcome.into(),
+                at: chrono::Utc::now().timestamp_millis(),
+                outcome: outcome.into(),
+                upstream_error: Some(raw.into()),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        drop(s);
+        let s = Store::open(dir.path().into()).unwrap();
+        let rows = s
+            .metrics(&Query {
+                search: "token_revoked".into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .rows;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].outcome, "HTTP 401 token_revoked");
+        assert!(rows[0].has_upstream_error);
+        assert!(rows[0].upstream_error.is_none());
+        assert_eq!(s.upstream_error(&rows[0].id).unwrap(), raw);
+    }
+
     #[test]
     fn legacy_requests_do_not_dilute_cache_hit_rate() {
         let dir = tempfile::tempdir().unwrap();

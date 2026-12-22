@@ -67,11 +67,26 @@ test("dashboard uses aggregated counts and updates chart range", async ({
   await button(page, "View all").click();
   await expect(page.locator("h1")).toHaveText("Request logs");
 });
+test("request logs display the original error as text on demand", async ({
+  page,
+}) => {
+  await desktop(page);
+  await openPage(page, "Request logs");
+  await button(page, "HTTP 401 token_revoked").click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toBeVisible();
+  await expect(dialog.locator("pre")).toHaveText(
+    'HTTP 401\n{"error":{"code":"token_revoked","message":"private <b>secret</b>"}}\n',
+    { useInnerText: false },
+  );
+  await dialog.getByRole("button", { name: "Close" }).click();
+  await expect(dialog).toBeHidden();
+});
 test("accounts explain rejected grants and paused renewal", async ({
   page,
 }) => {
   await desktop(page, {
-    status: { abc123: [0, 0, true] },
+    status: { abc123: [0, 42, true] },
     accounts: [
       {
         id: "abc123",
@@ -87,7 +102,7 @@ test("accounts explain rejected grants and paused renewal", async ({
   });
   await openPage(page, "Accounts");
   await expect(
-    page.getByText("Request rejected", { exact: true }),
+    page.getByText("Request rejected · 42 s", { exact: true }),
   ).toBeVisible();
   await expect(page.getByText(/remove duplicate credentials/i)).toBeVisible();
   await expect(page.locator(".account-card .dot.live")).toHaveCount(0);
@@ -331,10 +346,61 @@ test("removing the selected model resets the test target", async ({ page }) => {
   await page.getByPlaceholder("Enter a prompt").fill("Hello");
   page.once("dialog", (d) => d.accept());
   await button(page, "Send request").click();
-  await expect(page.locator("pre")).toHaveText("Hello world");
+  await expect(page.getByText("Hello world", { exact: true })).toBeVisible();
   expect(await calls(page, "playground")).toEqual([
-    { model: "gpt-6.2-astra", prompt: "Hello" },
+    {
+      model: "gpt-6.2-astra",
+      prompt: "Hello",
+      session: expect.any(String),
+      history: [],
+    },
   ]);
+});
+test("API test keeps successful turns, inspects each exchange and starts fresh", async ({
+  page,
+}) => {
+  await desktop(page, { running: true });
+  await openPage(page, "API test");
+  page.on("dialog", (d) => d.accept());
+  const send = async (text: string) => {
+    await page.getByLabel("Prompt").fill(text);
+    await button(page, "Send request").click();
+    if (text === "cancel") await button(page, "Cancel").click();
+    await expect(button(page, "Send request")).toBeVisible();
+  };
+  await send("first");
+  await send("fail");
+  await send("cancel");
+  await openPage(page, "Dashboard");
+  await openPage(page, "API test");
+  await send("next");
+  const turns = await calls(page, "playground");
+  expect(turns[3].session).toBe(turns[0].session);
+  expect(turns[3].history).toEqual([
+    { user: "first", assistant: "Hello world" },
+  ]);
+  const dialog = page.getByRole("dialog");
+  await button(page, "Raw request").first().click();
+  await expect(dialog.locator("pre")).toContainText("first");
+  await button(page, "Upstream WebSocket").click();
+  await expect(dialog.locator("pre")).toHaveText("ws first");
+  await button(page, "Response").click();
+  await expect(dialog.locator("pre")).toHaveText("raw frame 1\nraw frame 2");
+  await button(page, "Close").click();
+  await button(page, "Raw response").first().click();
+  await expect(dialog.locator("pre")).toContainText(
+    "data: partial\n\ndata: completed",
+  );
+  await button(page, "Close").click();
+  await button(page, "Raw response").nth(1).click();
+  await expect(dialog.locator("pre")).toContainText("request_rejected");
+  await button(page, "Close").click();
+  await button(page, "New conversation").click();
+  await expect(button(page, "Raw response")).toHaveCount(0);
+  await send("fresh");
+  const last = (await calls(page, "playground"))[4];
+  expect(last.history).toEqual([]);
+  expect(last.session).not.toBe(turns[0].session);
 });
 test("reject duplicate model IDs before saving", async ({ page }) => {
   await desktop(page);

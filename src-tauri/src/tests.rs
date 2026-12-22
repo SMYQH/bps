@@ -41,6 +41,30 @@ fn history_is_bounded_and_ordered() {
     assert_eq!(rows[0].id, "0");
 }
 #[test]
+fn raw_upstream_error_survives_restart_and_expires_with_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = storage::Store::open(dir.path().into()).unwrap();
+    let raw = "  {\"message\": \"private <secret> 请求\"}\n";
+    for (id, age) in [("recent", 0), ("expired", 604800001)] {
+        s.record(&bridge::Summary {
+            id: id.into(),
+            at: chrono::Utc::now().timestamp_millis() - age,
+            upstream_error: Some(raw.into()),
+            ..Default::default()
+        })
+        .unwrap();
+    }
+    drop(s);
+    let s = storage::Store::open(dir.path().into()).unwrap();
+    let rows = s.metrics(&metrics::Query::default()).unwrap().rows;
+    assert!(rows[0].has_upstream_error);
+    assert!(rows[0].upstream_error.is_none());
+    assert_eq!(s.upstream_error("recent").unwrap(), raw);
+    assert!(s.upstream_error("expired").is_err());
+    s.db.execute("DELETE FROM requests", []).unwrap();
+    assert!(s.upstream_error("recent").is_err());
+}
+#[test]
 fn starts_stopped() {
     assert!(!Service::default().running());
 }

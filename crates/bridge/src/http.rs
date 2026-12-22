@@ -14,7 +14,10 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as V};
 use sha2::{Digest, Sha256};
-use std::{convert::Infallible, sync::Arc};
+use std::{
+    convert::Infallible,
+    sync::{Arc, Mutex},
+};
 use tokio::{
     sync::mpsc,
     time::{timeout, Duration, Instant},
@@ -23,7 +26,7 @@ use tokio_tungstenite::{
     tungstenite::{
         handshake::{client::generate_key, derive_accept_key},
         protocol::{frame::coding::CloseCode, CloseFrame, Role, WebSocketConfig},
-        Message,
+        Message, Utf8Bytes,
     },
     WebSocketStream,
 };
@@ -42,6 +45,10 @@ pub struct Summary {
     pub account: String,
     pub model: String,
     pub outcome: String,
+    #[serde(skip)]
+    pub upstream_error: Option<String>,
+    #[serde(default)]
+    pub has_upstream_error: bool,
     pub ms: i64,
     pub first_ms: Option<i64>,
     pub input: Option<i64>,
@@ -49,7 +56,52 @@ pub struct Summary {
     pub output: Option<i64>,
     pub test: bool,
 }
+impl Summary {
+    fn add_upstream_error(&mut self, raw: &str) {
+        let text = self.upstream_error.get_or_insert_with(String::new);
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(raw);
+        self.has_upstream_error = true;
+    }
+}
 type Report = Arc<dyn Fn(Summary) + Send + Sync>;
+
+#[derive(Default, Serialize)]
+pub struct Exchange {
+    pub request: String,
+    pub response: String,
+}
+impl Exchange {
+    fn frame(&mut self, raw: &str) {
+        if !self.response.is_empty() {
+            self.response.push('\n');
+        }
+        self.response.push_str(raw);
+    }
+}
+
+type Capture = Arc<Mutex<Exchange>>;
+
+// The desktop allows one API test at a time. Each test gets a single-use header.
+#[derive(Clone, Default)]
+pub struct TestCapture(Arc<Mutex<Option<(String, Capture)>>>);
+impl TestCapture {
+    pub fn begin(&self) -> (String, Capture) {
+        let id = crate::random_id();
+        let trace = Capture::default();
+        *self.0.lock().unwrap() = Some((id.clone(), trace.clone()));
+        (id, trace)
+    }
+    fn claim(&self, id: &str) -> Option<Capture> {
+        let mut pending = self.0.lock().unwrap();
+        pending
+            .take_if(|(key, _)| key == id)
+            .map(|(_, trace)| trace)
+    }
+}
+
 #[derive(Clone)]
 pub struct Bridge {
     pub pool: Pool,
@@ -59,7 +111,7 @@ pub struct Bridge {
     pub client: reqwest::Client,
     pub endpoint: String,
     pub report: Report,
-    pub test_id: String,
+    pub capture: TestCapture,
     pub cancel: CancellationToken,
 }
 impl Bridge {
@@ -72,6 +124,7 @@ impl Bridge {
     }
 }
 struct Run {
+    trace: Option<Capture>,
     response_id: Option<String>,
     upstream_terminal: bool,
     lease: Lease,
@@ -89,7 +142,82 @@ type Socket = WebSocketStream<reqwest::Upgraded>;
 enum HandshakeError {
     Rejected,
     Transport,
-    Http { status: u16, retry: Option<u64> },
+    Http {
+        status: u16,
+        retry: Option<u64>,
+        detail: String,
+    },
+}
+
+async fn handshake_detail(mut response: reqwest::Response) -> String {
+    let mut body = Vec::new();
+    let read = async {
+        while let Some(chunk) = response.chunk().await? {
+            let remaining = (16 << 20) - body.len();
+            if chunk.len() > remaining {
+                body.extend_from_slice(&chunk[..remaining]);
+                return Ok(false);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok::<_, reqwest::Error>(true)
+    };
+    let complete = matches!(timeout(Duration::from_secs(3), read).await, Ok(Ok(true)));
+    let mut detail = format!(
+        "HTTP {}\n{}",
+        response.status().as_u16(),
+        String::from_utf8_lossy(&body)
+    );
+    if !complete {
+        detail.push_str("\n[incomplete HTTP error body]");
+    }
+    detail
+}
+
+/// Summarize one HTTP attempt for the local request log. Keep messages in the detail dialog.
+pub fn handshake_outcome(detail: &str) -> String {
+    let (status, body) = detail.split_once('\n').unwrap_or((detail, ""));
+    if !status
+        .strip_prefix("HTTP ")
+        .is_some_and(|s| s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return "upstream_error".into();
+    }
+    let Ok(value) = serde_json::from_str::<V>(body) else {
+        return status.into();
+    };
+    let code = value["error"]
+        .get("code")
+        .filter(|code| !code.is_null())
+        .unwrap_or(&value["code"]);
+    match code {
+        V::String(s)
+            if (1..=64).contains(&s.len())
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) =>
+        {
+            format!("{status} {s}")
+        }
+        V::Number(n) => format!("{status} {n}"),
+        _ => status.into(),
+    }
+}
+
+#[test]
+fn handshake_outcome_keeps_unstructured_details_out_of_the_log_label() {
+    for body in [
+        "private",
+        r#"{"error":{"code":"private text"}}"#,
+        r#"{"error":{"message":"private"}}"#,
+        r#"{"error":{"code":"incomplete"#,
+    ] {
+        assert_eq!(handshake_outcome(&format!("HTTP 403\n{body}")), "HTTP 403");
+    }
+    assert_eq!(
+        handshake_outcome("HTTP 400\n{\"code\":123}"),
+        "HTTP 400 123"
+    );
+    assert_eq!(handshake_outcome(""), "upstream_error");
 }
 
 fn retry_after(value: &str) -> Option<u64> {
@@ -154,7 +282,11 @@ async fn open(b: &Bridge, q: &Prepared, lease: &Lease) -> Result<Socket, Handsha
         } else {
             502
         };
-        return Err(HandshakeError::Http { status, retry });
+        return Err(HandshakeError::Http {
+            status,
+            retry,
+            detail: handshake_detail(r).await,
+        });
     }
     if r.headers()
         .get("sec-websocket-accept")
@@ -245,15 +377,17 @@ async fn respond(State(b): State<Bridge>, h: HeaderMap, request: Request) -> Res
         Ok(q) => q,
         Err(e) => return error(400, e),
     };
-    let session = header(&h, "session-id")
-        .or_else(|| header(&h, "session_id"))
-        .or_else(|| header(&h, "thread-id"));
+    let session = ["session-id", "session_id", "thread-id"]
+        .into_iter()
+        .filter_map(|name| header(&h, name))
+        .find(|id| !id.trim().is_empty() && id.len() <= 256);
     let started = Instant::now();
+    let trace = header(&h, "x-smarter-test").and_then(|id| b.capture.claim(id));
     let row = Summary {
         id: uuid::Uuid::new_v4().to_string(),
         at: chrono::Utc::now().timestamp_millis(),
         model: model.id.clone(),
-        test: header(&h, "x-smarter-test") == Some(&b.test_id),
+        test: trace.is_some(),
         outcome: "cancelled".into(),
         ..Default::default()
     };
@@ -276,6 +410,7 @@ async fn respond(State(b): State<Bridge>, h: HeaderMap, request: Request) -> Res
         }
     };
     let mut run = Run {
+        trace,
         response_id: None,
         upstream_terminal: false,
         row: Summary {
@@ -298,13 +433,25 @@ async fn respond(State(b): State<Bridge>, h: HeaderMap, request: Request) -> Res
                 let (status, retry) = match failure {
                     HandshakeError::Rejected => (409, None),
                     HandshakeError::Transport => (502, None),
-                    HandshakeError::Http { status, retry } => (status, retry),
+                    HandshakeError::Http {
+                        status,
+                        retry,
+                        ref detail,
+                    } => {
+                        run.row.add_upstream_error(detail);
+                        if let Some(trace) = &run.trace {
+                            trace.lock().unwrap().frame(detail);
+                        }
+                        (status, retry)
+                    }
                 };
-                run.lease.cool(retry.unwrap_or(match status {
-                    401 | 403 => 300,
-                    429 => 60,
-                    _ => 5,
-                }));
+                if !matches!(failure, HandshakeError::Rejected) {
+                    run.lease.cool(retry.unwrap_or(match status {
+                        401 | 403 => 300,
+                        429 => 60,
+                        _ => 5,
+                    }));
+                }
                 // Only handshake failures are eligible. A write will never return here.
                 if !retried {
                     if let Ok(next) = b.pool.reserve_except(
@@ -323,12 +470,10 @@ async fn respond(State(b): State<Bridge>, h: HeaderMap, request: Request) -> Res
                     run.row.outcome = "request_rejected".into();
                     return error(409, "request_rejected");
                 }
-                run.row.outcome = if status == 429 {
-                    "limited"
-                } else {
-                    "handshake"
-                }
-                .into();
+                run.row.outcome = match failure {
+                    HandshakeError::Http { detail, .. } => handshake_outcome(&detail),
+                    _ => format!("HTTP {status}"),
+                };
                 let mut response = error(status, "upstream_handshake");
                 if let Some(seconds) = retry {
                     response.headers_mut().insert("retry-after", seconds.into());
@@ -341,6 +486,7 @@ async fn respond(State(b): State<Bridge>, h: HeaderMap, request: Request) -> Res
     if let Some(key) = src["prompt_cache_key"]
         .as_str()
         .filter(|s| !s.trim().is_empty())
+        .or(session)
     {
         q.body["prompt_cache_key"] = json!(scoped_cache_key(&run.lease.id, &model.id, key));
     }
@@ -409,7 +555,8 @@ async fn respond(State(b): State<Bridge>, h: HeaderMap, request: Request) -> Res
     error(502, "generation_failed")
 }
 
-// Never echo arbitrary upstream error text or identifiers to callers or logs.
+// Never echo arbitrary upstream error text or identifiers to callers or logs
+// outside the local request details, which retain the original upstream errors.
 fn public_code(code: &str) -> Option<&'static str> {
     [
         "request_rejected",
@@ -447,7 +594,9 @@ async fn close_normal(ws: &mut Socket) {
 async fn next_event<E>(
     ws: &mut (impl futures_util::Stream<Item = Result<Message, E>> + Unpin),
     idle: Duration,
-) -> crate::Result<V> {
+    row: &mut Summary,
+    trace: Option<&Capture>,
+) -> crate::Result<(V, Utf8Bytes)> {
     timeout(idle, async {
         loop {
             match ws
@@ -457,10 +606,21 @@ async fn next_event<E>(
                 .map_err(|_| "disconnected")?
             {
                 Message::Ping(_) | Message::Pong(_) => continue,
+                Message::Close(Some(frame)) => {
+                    let detail = format!("WebSocket {}\n{}", u16::from(frame.code), frame.reason);
+                    row.add_upstream_error(&detail);
+                    if let Some(trace) = trace {
+                        trace.lock().unwrap().frame(&detail);
+                    }
+                    return Err("disconnected");
+                }
                 Message::Text(s) => {
+                    if let Some(trace) = trace {
+                        trace.lock().unwrap().frame(&s);
+                    }
                     let event = serde_json::from_str(&s).map_err(|_| "protocol")?;
                     if !Prepared::control(&event) {
-                        return Ok(event);
+                        return Ok((event, s));
                     }
                 }
                 _ => return Err("disconnected"),
@@ -469,6 +629,23 @@ async fn next_event<E>(
     })
     .await
     .map_err(|_| "timeout")?
+}
+
+#[tokio::test]
+async fn unexpected_close_retains_upstream_reason() {
+    let mut frames = tokio_stream::iter([Ok::<_, ()>(Message::Close(Some(CloseFrame {
+        code: CloseCode::Policy,
+        reason: "private reason".into(),
+    })))]);
+    let mut row = Summary::default();
+    assert_eq!(
+        next_event(&mut frames, Duration::from_secs(1), &mut row, None).await,
+        Err("disconnected")
+    );
+    assert_eq!(
+        row.upstream_error.as_deref(),
+        Some("WebSocket 1008\nprivate reason")
+    );
 }
 
 #[tokio::test]
@@ -483,7 +660,13 @@ async fn heartbeat_does_not_extend_idle_timeout() {
         ))
     });
     assert_eq!(
-        next_event(&mut frames, Duration::from_millis(25)).await,
+        next_event(
+            &mut frames,
+            Duration::from_millis(25),
+            &mut Summary::default(),
+            None
+        )
+        .await,
         Err("timeout")
     );
 }
@@ -498,15 +681,22 @@ async fn pump(
     if run.lease.rejected() {
         return Err("request_rejected");
     }
-    timeout(
-        Duration::from_secs(30),
-        ws.send(Message::text(q.body.take().to_string())),
-    )
-    .await
-    .map_err(|_| "timeout")?
-    .map_err(|_| "disconnected")?;
+    let body = q.body.take().to_string();
+    if let Some(trace) = &run.trace {
+        trace.lock().unwrap().request.clone_from(&body);
+    }
+    timeout(Duration::from_secs(30), ws.send(Message::text(body)))
+        .await
+        .map_err(|_| "timeout")?
+        .map_err(|_| "disconnected")?;
     loop {
-        let v = next_event(ws, Duration::from_secs(180)).await?;
+        let (v, raw) = next_event(
+            ws,
+            Duration::from_secs(180),
+            &mut run.row,
+            run.trace.as_ref(),
+        )
+        .await?;
         if run.response_id.is_none() {
             run.response_id = v["response"]["id"]
                 .as_str()
@@ -537,8 +727,10 @@ async fn pump(
             _ => false,
         };
         if failed {
+            run.row.add_upstream_error(&raw);
+            let retry = errors.iter().find_map(|err| err["retry_after"].as_u64());
             if errors.iter().any(|err| err["code"] == "request_rejected") {
-                run.lease.reject();
+                run.lease.reject(retry);
                 return Err("request_rejected");
             }
             if errors.iter().any(|err| {
@@ -547,7 +739,6 @@ async fn pump(
                         .as_str()
                         .is_some_and(|s| s.contains("rate_limit"))
             }) {
-                let retry = errors.iter().find_map(|err| err["retry_after"].as_u64());
                 run.lease.cool(retry.unwrap_or(60));
                 return Err("limited");
             }

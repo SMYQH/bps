@@ -761,6 +761,13 @@ async fn server(
     key: &str,
     endpoint: String,
 ) -> (String, CancellationToken, Arc<Mutex<Vec<Summary>>>) {
+    test_server(key, endpoint, Default::default()).await
+}
+async fn test_server(
+    key: &str,
+    endpoint: String,
+    capture: TestCapture,
+) -> (String, CancellationToken, Arc<Mutex<Vec<Summary>>>) {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1/responses", l.local_addr().unwrap());
     let pool = Pool::default();
@@ -795,12 +802,60 @@ async fn server(
         ],
         client: client("").unwrap(),
         report: Arc::new(move |s| r.lock().unwrap().push(s)),
-        test_id: "secret".into(),
+        capture,
         cancel: CancellationToken::new(),
     };
     let cancel = b.cancel.clone();
     tokio::spawn(async move { axum::serve(l, b.router()).await.unwrap() });
     (url, cancel, recorded)
+}
+#[tokio::test]
+async fn playground_captures_only_its_own_unmodified_websocket_frames() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let capture = TestCapture::default();
+    let (id, trace) = capture.begin();
+    let (url, _, records) = test_server(
+        "",
+        format!("http://{}", listener.local_addr().unwrap()),
+        capture,
+    )
+    .await;
+    let raw = r#" {"type":"error","message":"private","code":"request_rejected"} "#;
+    let heartbeat = r#"{"type":"basispoints.response.heartbeat"}"#;
+    let worker = tokio::spawn(async move {
+        let mut ws = accept_async(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        let request = ws.next().await.unwrap().unwrap().into_text().unwrap();
+        for frame in [heartbeat, raw] {
+            ws.send(Message::text(frame)).await.unwrap();
+        }
+        request
+    });
+    let result = client("")
+        .unwrap()
+        .post(&url)
+        .header("x-smarter-test", &id)
+        .json(&json!({"input":"sample"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(!result.text().await.unwrap().contains("private"));
+    let sent = worker.await.unwrap();
+    client("")
+        .unwrap()
+        .post(&url)
+        .header("x-smarter-test", &id)
+        .json(&json!({"input":"sample","model":"restricted"}))
+        .send()
+        .await
+        .unwrap();
+    let rows = records.lock().unwrap();
+    assert!(rows[0].test);
+    assert!(!rows[1].test);
+    let data = trace.lock().unwrap();
+    assert_eq!(data.request, sent.as_str());
+    assert_eq!(data.response, format!("{heartbeat}\n{raw}"));
 }
 #[tokio::test]
 async fn output_limit_rejected_before_handshake() {
@@ -827,6 +882,7 @@ async fn last_handshake_failure_preserves_only_status_and_bounded_retry_hint() {
     use axum::{http::StatusCode, routing::get, Router};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    const REVOKED: &str = r#"{"error":{"code":"token_revoked","message":"private"}}"#;
     for (last, hint, expected, retry) in [
         (401, "17", 401, Some("17")),
         (403, "private", 403, None),
@@ -846,10 +902,11 @@ async fn last_handshake_failure_preserves_only_status_and_bounded_retry_hint() {
                 let n = count.fetch_add(1, Ordering::SeqCst);
                 async move {
                     let (status, hint) = if n == 0 { (429, "11") } else { (last, hint) };
+                    let body = if status == 401 { REVOKED } else { "private" };
                     (
                         StatusCode::from_u16(status).unwrap(),
                         [("retry-after", hint), ("location", "/private")],
-                        "private",
+                        body,
                     )
                 }
             }),
@@ -873,8 +930,21 @@ async fn last_handshake_failure_preserves_only_status_and_bounded_retry_hint() {
         let body = res.json::<Value>().await.unwrap();
         assert_eq!(body["error"]["code"], "upstream_handshake");
         assert!(!body.to_string().contains("private"));
+        assert!(!body.to_string().contains("token_revoked"));
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
-        assert_eq!(records.lock().unwrap().len(), 1);
+        let rows = records.lock().unwrap();
+        assert_eq!(rows.len(), 1);
+        let detail = if last == 401 {
+            assert_eq!(rows[0].outcome, "HTTP 401 token_revoked");
+            REVOKED
+        } else {
+            assert_eq!(rows[0].outcome, format!("HTTP {last}"));
+            "private"
+        };
+        assert_eq!(
+            rows[0].upstream_error.as_deref(),
+            Some(format!("HTTP 429\nprivate\n\nHTTP {last}\n{detail}").as_str())
+        );
         worker.abort();
     }
 }
@@ -882,7 +952,12 @@ async fn last_handshake_failure_preserves_only_status_and_bounded_retry_hint() {
 async fn terminal_response(event: Value, stream: bool) -> Value {
     use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (url, _, _) = server("", format!("http://{}", listener.local_addr().unwrap())).await;
+    let (url, _, records) = server("", format!("http://{}", listener.local_addr().unwrap())).await;
+    let expected_error = (event["type"] == "error"
+        || event["type"] == "response.failed"
+        || !event["error"].is_null()
+        || !event["response"]["error"].is_null())
+    .then(|| event.to_string());
     let worker = tokio::spawn(async move {
         let mut ws = accept_async(listener.accept().await.unwrap().0)
             .await
@@ -909,6 +984,7 @@ async fn terminal_response(event: Value, stream: bool) -> Value {
     let body = response.text().await.unwrap();
     worker.await.unwrap();
     assert!(!body.contains("private"));
+    assert_eq!(records.lock().unwrap()[0].upstream_error, expected_error);
     if stream {
         assert_eq!(status, 200);
         let data = body
@@ -1056,6 +1132,59 @@ async fn eligible_alternate_completes_once_after_failed_handshake() {
     assert_eq!(rows[0].outcome, "ok");
 }
 #[tokio::test]
+async fn session_cache_reuses_prefix_without_leaking_session_or_overriding_client_key() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (url, _, records) = server("", format!("http://{}", listener.local_addr().unwrap())).await;
+    let client = client("").unwrap();
+    let mut keys = Vec::new();
+    for (header, session, key) in [
+        ("session-id", "private-A", None),
+        ("session_id", "private-A", None),
+        ("thread-id", "private-A", Some(" ")),
+        ("session-id", "private-B", None),
+        ("session-id", "private-A", Some("private-explicit")),
+        ("session-id", "private-B", Some("private-explicit")),
+    ] {
+        let mut request = json!({"model":"restricted","input":format!("turn {}",keys.len())});
+        if let Some(key) = key {
+            request["prompt_cache_key"] = json!(key);
+        }
+        let send = client
+            .post(&url)
+            .header(header, session)
+            .json(&request)
+            .send();
+        let upstream = async {
+            let mut ws = accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            let raw = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let body: Value = serde_json::from_str(&raw).unwrap();
+            assert!(!raw.contains("private-"));
+            ws.send(Message::text(
+                json!({"type":"response.completed","response":{"output":[]}}).to_string(),
+            ))
+            .await
+            .unwrap();
+            body["prompt_cache_key"].clone()
+        };
+        let (response, key) = tokio::join!(send, upstream);
+        assert_eq!(response.unwrap().status(), 200);
+        keys.push(key);
+    }
+    assert!(keys[0].as_str().is_some_and(|k| k.starts_with("bps-")));
+    assert_eq!(keys[0], keys[1]);
+    assert_eq!(keys[0], keys[2]);
+    assert_ne!(keys[0], keys[3]);
+    assert_ne!(keys[0], keys[4]);
+    assert_eq!(keys[4], keys[5]);
+    assert!(records
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|r| r.cached_input.is_none()));
+}
+#[tokio::test]
 async fn cache_keys_are_stable_per_account_and_output_errors_are_redacted() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (url, _, records) = server("", format!("http://{}", listener.local_addr().unwrap())).await;
@@ -1095,9 +1224,9 @@ async fn cache_keys_are_stable_per_account_and_output_errors_are_redacted() {
     assert!(!serde_json::to_string(&*rows).unwrap().contains("private"));
 }
 #[tokio::test]
-async fn rejected_grants_cannot_open_another_socket() {
+async fn rejected_grants_cannot_open_another_socket_during_cooldown() {
     for event in [
-        json!({"type":"error","code":"request_rejected"}),
+        json!({"type":"error","code":"request_rejected","retry_after":1,"message":"private"}),
         json!({"type":"error","error":{"code":"request_rejected"}}),
         json!({"type":"response.failed","response":{"error":{"code":"request_rejected"}}}),
         json!({"type":"response.incomplete","response":{"error":{"code":"request_rejected"}}}),
@@ -1112,12 +1241,13 @@ async fn rejected_grants_cannot_open_another_socket() {
                 .json(&json!({"model":"restricted","input":"hi"}))
                 .send()
         };
+        let raw = format!("  {event}\n");
         let reject = async {
             let mut ws = accept_async(listener.accept().await.unwrap().0)
                 .await
                 .unwrap();
             ws.next().await.unwrap().unwrap();
-            ws.send(Message::text(event.to_string())).await.unwrap();
+            ws.send(Message::text(raw.clone())).await.unwrap();
         };
         let (response, ()) = tokio::join!(send(), reject);
         assert_eq!(response.unwrap().status(), 502);
@@ -1125,7 +1255,20 @@ async fn rejected_grants_cannot_open_another_socket() {
             _=listener.accept()=>panic!("rejected grant dialed again"),
             response=send()=>assert_eq!(response.unwrap().status(),409),
         }
-        assert_eq!(records.lock().unwrap()[0].outcome, "request_rejected");
+        {
+            let rows = records.lock().unwrap();
+            assert_eq!(rows[0].outcome, "request_rejected");
+            assert_eq!(rows[0].upstream_error.as_ref(), Some(&raw));
+            assert!(rows[1].upstream_error.is_none());
+        }
+        if event["retry_after"] == 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+            tokio::select! {
+                accepted=listener.accept()=> { accepted.unwrap(); }
+                _=send()=>panic!("token still blocked after cooldown"),
+                _=tokio::time::sleep(std::time::Duration::from_secs(3))=>panic!("no new socket"),
+            }
+        }
     }
 }
 
@@ -1188,7 +1331,7 @@ async fn ineligible_alternate_preserves_handshake_failure() {
     let rows = records.lock().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].account, "one");
-    assert_eq!(rows[0].outcome, "handshake");
+    assert_eq!(rows[0].outcome, "HTTP 502");
 }
 #[tokio::test]
 async fn incomplete_preserves_response_and_usage() {

@@ -300,6 +300,16 @@ small {
   background: #ef594917;
   color: var(--error);
 }
+button.tag {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-decoration: underline dotted;
+  text-underline-offset: 3px;
+}
+button.tag:hover {
+  text-decoration-style: solid;
+}
 .stats,
 .panels,
 .preview,
@@ -613,6 +623,9 @@ dialog {
 dialog::backdrop {
   background: #08152459;
 }
+dialog.error-detail {
+  width: min(760px, 90%);
+}
 dialog section {
   padding: 24px;
 }
@@ -745,9 +758,70 @@ button[data-slot]:enabled:active {
 input[aria-invalid="true"] {
   border-color: var(--error);
 }
-.output {
-  min-height: 112px;
+.playground select {
+  max-width: min(34vw, 360px);
+}
+.playground textarea {
+  margin: 12px 0;
+}
+.thread {
+  height: max(190px, calc(100vh - 350px));
+  margin-top: 14px;
+  border-block: 1px solid var(--line);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.thread-empty {
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  height: 100%;
+  text-align: center;
+  gap: 8px;
+}
+.thread-empty svg,
+.chat-actions button {
+  color: var(--blue);
+}
+.chat-turn {
+  padding: 16px 10px 14px 0;
+  overflow-wrap: anywhere;
   line-height: 1.7;
+}
+.chat-user,
+.chat-answer {
+  white-space: pre-wrap;
+  user-select: text;
+}
+.chat-user {
+  margin: 0 0 12px auto;
+  width: fit-content;
+  max-width: 85%;
+  padding: 8px 14px;
+  border-radius: 12px 12px 3px 12px;
+  background: var(--tint);
+}
+.chat-answer {
+  margin-top: 4px;
+}
+.chat-actions {
+  margin-top: 8px;
+  font-size: 13px;
+  gap: 16px;
+}
+.chat-actions button:hover {
+  text-decoration: underline;
+}
+dialog.raw-exchange {
+  width: min(940px, 92%);
+}
+.raw-exchange pre {
+  height: 55vh;
+  max-height: none;
+  margin-bottom: 14px;
+}
+.raw-exchange small {
+  overflow-wrap: anywhere;
 }
 .pagination {
   margin-top: 14px;
@@ -780,6 +854,9 @@ p,
 }
 dialog .line {
   justify-content: flex-end;
+}
+dialog .line.spread {
+  justify-content: space-between;
 }
 .usage-summary {
   display: grid;

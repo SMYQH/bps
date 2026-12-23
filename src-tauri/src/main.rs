@@ -148,6 +148,7 @@ fn main() {
             stop_bridge,
             save,
             metrics,
+            success_detail,
             upstream_error,
             clear_logs,
             cancel_test,

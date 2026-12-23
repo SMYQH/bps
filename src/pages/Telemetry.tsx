@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Button } from "../components/ui/button";
+import { MessageView } from "../components/MessageView";
 import {
   Activity,
   ArrowRight,
@@ -368,6 +369,9 @@ export function Dashboard(props: PageProps) {
     </>
   );
 }
+type DetailPart = "request" | "response" | "error";
+type LogDetail = { row: Row } & Partial<Record<DetailPart, string>>;
+
 function Table({
   s,
   rows,
@@ -376,12 +380,30 @@ function Table({
   filtered,
 }: PageProps & { rows: Row[]; filtered?: boolean }) {
   const modal = useRef<HTMLDialogElement>(null);
-  const [detail, setDetail] = useState("");
+  const [detail, setDetail] = useState<LogDetail | null>(null);
+  const [part, setPart] = useState<DetailPart>("request");
+  const raw = detail?.[part] ?? "";
   const [copied, setCopied] = useState(false);
-  async function showError(id: string) {
+  function account(row: Row) {
+    return (
+      s.accounts.find((a) => a.id === row.account)?.label ??
+      (row.account.slice(0, 6) || "—")
+    );
+  }
+  async function showDetail(row: Row) {
     try {
-      const raw = await invoke<string>("upstream_error", { id });
-      setDetail(raw);
+      const args = { id: row.id };
+      const exchange = row.has_success
+        ? await invoke<{ request: string; response: string }>(
+            "success_detail",
+            args,
+          )
+        : null;
+      const upstream = row.has_upstream_error
+        ? await invoke<string>("upstream_error", args)
+        : undefined;
+      setDetail({ row, ...exchange, error: upstream });
+      setPart(exchange ? "request" : "error");
       setCopied(false);
       modal.current?.showModal();
     } catch (e) {
@@ -422,26 +444,20 @@ function Table({
               <td title={r.id}>
                 {new Date(r.at).toLocaleDateString()} {time(r.at)}
               </td>
-              <td>
-                {s.accounts.find((a) => a.id === r.account)?.label ??
-                  (r.account.slice(0, 6) || "—")}
-              </td>
+              <td>{account(r)}</td>
               <td title={r.model}>
                 {r.model}{" "}
                 {r.test && <span className="tag">{t("Test", "测试")}</span>}
               </td>
               <td>
-                {r.has_upstream_error ? (
+                {r.has_success || r.has_upstream_error ? (
                   <button
                     className={"tag " + (r.outcome === "ok" ? "good" : "bad")}
-                    title={t(
-                      "View original upstream error",
-                      "查看上游原始错误",
-                    )}
+                    title={t("View request details", "查看请求详情")}
                     aria-haspopup="dialog"
-                    onClick={() => void showError(r.id)}
+                    onClick={() => void showDetail(r)}
                   >
-                    {r.outcome.split("/")[0]}
+                    {r.outcome.split("/")[0]} · {t("Details", "详情")}
                   </button>
                 ) : (
                   <span
@@ -470,14 +486,16 @@ function Table({
       </table>
       <dialog
         ref={modal}
-        className="error-detail"
+        className={detail?.row.has_success ? "raw-exchange" : "error-detail"}
         aria-labelledby="error-title"
-        onClose={() => setDetail("")}
+        onClose={() => setDetail(null)}
       >
         <section>
           <div className="line spread">
             <h2 id="error-title">
-              {t("Original upstream error", "上游原始错误")}
+              {detail?.row.has_success
+                ? t("Request details", "请求详情")
+                : t("Original upstream error", "上游原始错误")}
             </h2>
             <Button size="sm" onClick={() => modal.current?.close()}>
               {t("Close", "关闭")}
@@ -489,19 +507,58 @@ function Table({
               "内容未经脱敏，分享前请检查敏感信息。",
             )}
           </p>
-          <pre>{detail}</pre>
+          {detail?.row.has_success && (
+            <div className="charttabs line w-fit">
+              {(["request", "response", "error"] as const).map((name) =>
+                detail[name] !== undefined ? (
+                  <button
+                    key={name}
+                    aria-pressed={part === name}
+                    className={part === name ? "chosen" : ""}
+                    onClick={() => {
+                      setPart(name);
+                      setCopied(false);
+                    }}
+                  >
+                    {name === "request"
+                      ? t("Request", "请求")
+                      : name === "response"
+                        ? t("Final response", "最终响应")
+                        : t("Upstream error", "上游错误")}
+                  </button>
+                ) : null,
+              )}
+            </div>
+          )}
+          {detail && (
+            <MessageView
+              key={part}
+              raw={raw}
+              t={t}
+              parameters={[
+                [t("Model", "模型"), detail.row.model],
+                [t("Account", "账号"), account(detail.row)],
+                [t("Request ID", "请求 ID"), detail.row.id],
+              ]}
+            />
+          )}
           <Button
             size="sm"
             className="mt-3"
             onClick={() =>
+              detail &&
               navigator.clipboard
-                .writeText(detail)
+                .writeText(raw)
                 .then(() => setCopied(true))
                 .catch(error)
             }
           >
             <Copy />
-            {copied ? t("Copied", "已复制") : t("Copy error", "复制错误详情")}
+            {copied
+              ? t("Copied", "已复制")
+              : part === "error"
+                ? t("Copy error", "复制错误详情")
+                : t("Copy original", "复制原文")}
           </Button>
         </section>
       </dialog>
@@ -640,8 +697,8 @@ export function History(props: PageProps & { usage: boolean }) {
               "未缓存输入和命中率仅统计上游报告缓存数量的请求。费用按标准 API Token 单价估算（USD）。* 表示未计入用量或单价未知的请求。横线表示未知。",
             )
           : t(
-              "Logs include unredacted upstream errors for 7 days. Click an underlined result to view details.",
-              "日志保留 7 天，包含未经脱敏的上游错误。点击带下划线的结果查看详情。",
+              "Logs and upstream errors are kept for 7 days. Click Details to see unredacted errors or the request and final response for the latest 20 successes.",
+              "日志和上游错误保留 7 天。最近 20 条成功请求保留请求和最终响应。点击「详情」查看，内容未经脱敏。",
             )}
       </p>
       {usage && (

@@ -4,7 +4,7 @@ use super::{
 };
 use bridge::{
     scheduler::{Pool, Route},
-    Bridge, Model, Summary,
+    Bridge, Exchange, Model, Summary,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -128,8 +128,42 @@ impl Store {
             )
             .map_err(|_| IO)?;
         }
+        if let (1, "ok", Some(detail)) = (inserted, s.outcome.as_str(), &s.success) {
+            tx.execute(
+                "INSERT INTO request_successes(request_id,request,response) VALUES(?,?,?)",
+                [&s.id, &detail.request, &detail.response],
+            )
+            .map_err(|_| IO)?;
+            // Match the log order even when an earlier request finishes late.
+            tx.execute(
+                "DELETE FROM request_successes WHERE request_id IN (
+                    SELECT d.request_id FROM request_successes d
+                    JOIN requests r ON r.id=d.request_id
+                    ORDER BY r.at DESC, r.rowid DESC LIMIT -1 OFFSET 20
+                )",
+                [],
+            )
+            .map_err(|_| IO)?;
+        }
         tx.commit().map_err(|_| IO)?;
         self.prune()
+    }
+    pub fn success_detail(&self, id: &str) -> Result<Exchange> {
+        self.db
+            .query_row(
+                "SELECT request,response FROM request_successes WHERE request_id=?",
+                [id],
+                |r| {
+                    Ok(Exchange {
+                        request: r.get(0)?,
+                        response: r.get(1)?,
+                    })
+                },
+            )
+            .map_err(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => "detail_expired",
+                _ => IO,
+            })
     }
     pub fn upstream_error(&self, id: &str) -> Result<String> {
         self.db
@@ -369,6 +403,12 @@ pub async fn save(
     }
     store.save_secrets(&secrets)?;
     store.set("config", &serde_json::to_string(&config).map_err(|_| IO)?)
+}
+#[tauri::command]
+pub async fn success_detail(d: State<'_, Desktop>, id: String) -> Result<Exchange> {
+    let store = d.store.lock().unwrap();
+    store.prune()?;
+    store.success_detail(&id)
 }
 #[tauri::command]
 pub async fn upstream_error(d: State<'_, Desktop>, id: String) -> Result<String> {

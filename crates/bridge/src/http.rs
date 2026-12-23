@@ -3,7 +3,7 @@ use crate::{
     scheduler::{Lease, Pool, MAX_RETRY_AFTER_SECONDS},
 };
 use axum::{
-    body::Body,
+    body::{Body, Bytes},
     extract::{DefaultBodyLimit, FromRequest, Request, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
@@ -49,6 +49,10 @@ pub struct Summary {
     pub upstream_error: Option<String>,
     #[serde(default)]
     pub has_upstream_error: bool,
+    #[serde(skip)]
+    pub success: Option<Exchange>,
+    #[serde(default)]
+    pub has_success: bool,
     pub ms: i64,
     pub first_ms: Option<i64>,
     pub input: Option<i64>,
@@ -68,7 +72,7 @@ impl Summary {
 }
 type Report = Arc<dyn Fn(Summary) + Send + Sync>;
 
-#[derive(Default, Serialize)]
+#[derive(Clone, Default, Serialize)]
 pub struct Exchange {
     pub request: String,
     pub response: String,
@@ -358,13 +362,21 @@ async fn respond(State(b): State<Bridge>, h: HeaderMap, request: Request) -> Res
     if let Some(response) = access_error(&b, &h) {
         return response;
     }
-    let src = tokio::select! {
+    let (parts, body) = request.into_parts();
+    let request = Request::from_parts(parts.clone(), body);
+    let payload = tokio::select! {
         _ = b.cancel.cancelled() => return error(503, "stopped"),
-        body = timeout(Duration::from_secs(30), Json::<V>::from_request(request, &b)) => match body {
-            Ok(Ok(Json(src))) => src,
+        body = timeout(Duration::from_secs(30), Bytes::from_request(request, &b)) => match body {
+            Ok(Ok(bytes)) => bytes,
             Ok(Err(e)) => return e.into_response(),
             Err(_) => return error(408, "request_timeout"),
         }
+    };
+    // Keep the original JSON bytes for successful requests, without HTTP headers.
+    let request = Request::from_parts(parts, Body::from(payload.clone()));
+    let src = match Json::<V>::from_request(request, &b).await {
+        Ok(Json(src)) => src,
+        Err(e) => return e.into_response(),
     };
     let Some(model) = b
         .models
@@ -495,7 +507,7 @@ async fn respond(State(b): State<Bridge>, h: HeaderMap, request: Request) -> Res
         let result = tokio::select! {
             _ = b.cancel.cancelled() => return,
             _ = tx.closed() => return,
-            r = pump(&mut ws, q, &tx, &mut run) => r,
+            r = pump(&mut ws, q, &tx, &mut run, payload) => r,
         };
         if let Err(reason) = result {
             run.row.outcome = reason.into();
@@ -676,6 +688,7 @@ async fn pump(
     mut q: Prepared,
     tx: &mpsc::Sender<V>,
     run: &mut Run,
+    payload: Bytes,
 ) -> crate::Result<()> {
     // Another request can be rejected while this connection is upgrading.
     if run.lease.rejected() {
@@ -760,14 +773,21 @@ async fn pump(
                 Some("response.incomplete") => Some("incomplete"),
                 _ => None,
             };
-            if let Some(value) = outcome {
-                run.row.outcome = value.into();
-            }
+            // Streaming and non-streaming callers share the final translated response.
+            let response = (outcome == Some("ok")).then(|| event["response"].to_string());
             timeout(Duration::from_secs(30), tx.send(event))
                 .await
                 .map_err(|_| "slow_client")?
                 .map_err(|_| "cancelled")?;
-            if outcome.is_some() {
+            if let Some(value) = outcome {
+                run.row.outcome = value.into();
+                if let Some(response) = response {
+                    run.row.success = Some(Exchange {
+                        request: String::from_utf8_lossy(&payload).into_owned(),
+                        response,
+                    });
+                    run.row.has_success = true;
+                }
                 return Ok(());
             }
         }

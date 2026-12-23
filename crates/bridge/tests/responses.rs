@@ -972,11 +972,13 @@ async fn terminal_response(event: Value, stream: bool) -> Value {
         assert!(matches!(frame, Message::Close(Some(close)) if close.code == CloseCode::Normal));
         ws.flush().await.unwrap();
     });
+    let original = format!(r#"{{ "input": "go", "stream": {stream} }}"#);
     let response = client("")
         .unwrap()
         .post(url)
         .timeout(std::time::Duration::from_secs(5))
-        .json(&json!({"input":"go","stream":stream}))
+        .header("content-type", "application/json")
+        .body(original.clone())
         .send()
         .await
         .unwrap();
@@ -985,7 +987,7 @@ async fn terminal_response(event: Value, stream: bool) -> Value {
     worker.await.unwrap();
     assert!(!body.contains("private"));
     assert_eq!(records.lock().unwrap()[0].upstream_error, expected_error);
-    if stream {
+    let result = if stream {
         assert_eq!(status, 200);
         let data = body
             .lines()
@@ -997,7 +999,21 @@ async fn terminal_response(event: Value, stream: bool) -> Value {
         let value: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(status, if value["error"].is_null() { 200 } else { 502 });
         value
+    };
+    let rows = records.lock().unwrap();
+    let row = &rows[0];
+    if result["status"] == "completed" {
+        let saved = row.success.as_ref().unwrap();
+        assert_eq!(saved.request, original);
+        assert_eq!(
+            serde_json::from_str::<Value>(&saved.response).unwrap(),
+            result
+        );
+        assert!(serde_json::to_value(row).unwrap().get("success").is_none());
+    } else {
+        assert!(row.success.is_none());
     }
+    result
 }
 
 #[tokio::test]
@@ -1054,7 +1070,12 @@ async fn successful_and_incomplete_generations_close_normally() {
     for status in ["completed", "incomplete"] {
         let event =
             json!({"type":format!("response.{status}"),"response":{"status":status,"output":[]}});
-        assert_eq!(terminal_response(event, true).await["status"], status);
+        for stream in [false, true] {
+            assert_eq!(
+                terminal_response(event.clone(), stream).await["status"],
+                status
+            );
+        }
     }
 }
 

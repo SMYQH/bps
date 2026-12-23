@@ -9,6 +9,7 @@ import {
   MessagesSquare,
 } from "lucide-react";
 import { Button } from "../components/ui/button";
+import { MessageView } from "../components/MessageView";
 import { base, type PageProps } from "../types";
 
 type Exchange = { request: string; response: string };
@@ -89,9 +90,7 @@ function Inspector({
             ))}
           </div>
         </div>
-        <pre key={source + view}>
-          {raw || t("No data captured.", "未捕获到报文。")}
-        </pre>
+        <MessageView key={source + view} raw={raw} t={t} />
         <div className="line spread">
           <small>{turn.model}</small>
           <Button
@@ -149,8 +148,8 @@ export function Playground({ s, t, run, error }: PageProps) {
     if (
       !confirm(
         t(
-          "Clear this conversation and its original messages?",
-          "清除此对话及其原始报文？",
+          "Clear this conversation and its original messages? Copies saved in Request logs will remain.",
+          "清除此对话及其原始报文？请求日志中保存的副本仍会保留。",
         ),
       )
     )

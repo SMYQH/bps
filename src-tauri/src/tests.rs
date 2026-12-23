@@ -41,6 +41,56 @@ fn history_is_bounded_and_ordered() {
     assert_eq!(rows[0].id, "0");
 }
 #[test]
+fn only_twenty_newest_successes_keep_bodies_across_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = storage::Store::open(dir.path().into()).unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    for i in 0..22 {
+        s.record(&bridge::Summary {
+            id: i.to_string(),
+            at: if i == 21 { now - 100 } else { now },
+            account: (i % 2).to_string(),
+            outcome: "ok".into(),
+            test: i % 2 == 0,
+            success: Some(bridge::Exchange {
+                request: format!(r#"{{"input":{i}}}"#),
+                response: format!(r#"{{"output":{i}}}"#),
+            }),
+            upstream_error: (i == 0).then(|| "retry".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    }
+    s.record(&bridge::Summary {
+        id: "failure".into(),
+        at: now,
+        outcome: "HTTP 401".into(),
+        upstream_error: Some("failed".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    drop(s);
+    let s = storage::Store::open(dir.path().into()).unwrap();
+    let rows = s.metrics(&metrics::Query::default()).unwrap().rows;
+    assert_eq!(rows.len(), 23);
+    assert_eq!(rows.iter().filter(|r| r.has_success).count(), 20);
+    assert!(rows.iter().all(|r| r.success.is_none()));
+    assert!(s.success_detail("0").is_err());
+    assert!(s.success_detail("21").is_err());
+    assert_eq!(s.upstream_error("0").unwrap(), "retry");
+    assert_eq!(s.upstream_error("failure").unwrap(), "failed");
+    let detail = s.success_detail("20").unwrap();
+    assert_eq!(detail.request, r#"{"input":20}"#);
+    assert_eq!(detail.response, r#"{"output":20}"#);
+    s.db.execute("UPDATE requests SET at=0 WHERE id='20'", [])
+        .unwrap();
+    s.prune().unwrap();
+    assert!(s.success_detail("20").is_err());
+    assert!(s.success_detail("1").is_ok());
+    s.db.execute("DELETE FROM requests", []).unwrap();
+    assert!(s.success_detail("1").is_err());
+}
+#[test]
 fn raw_upstream_error_survives_restart_and_expires_with_request() {
     let dir = tempfile::tempdir().unwrap();
     let s = storage::Store::open(dir.path().into()).unwrap();

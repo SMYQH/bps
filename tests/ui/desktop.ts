@@ -104,7 +104,8 @@ export async function desktop(page: Page, options: Scenario = {}) {
       ? []
       : Array.from({ length: 105 }, (_, i) => ({
           id: "id" + i,
-          has_upstream_error: i === 5,
+          has_upstream_error: i === 5 || i === 2,
+          has_success: i < 25 && i % 5 !== 0,
           at: now - i * 11000,
           account: "abc123",
           model: i === 104 ? "archived-model" : model,
@@ -158,7 +159,13 @@ export async function desktop(page: Page, options: Scenario = {}) {
               return structuredClone(s);
             case "check_update":
               return update ?? null;
+            case "success_detail":
+              return {
+                request: '{ "input": "hello", "stream": true }',
+                response: '{"status":"completed","output":["world"]}',
+              };
             case "upstream_error":
+              if (args.id === "id2") return 'HTTP 429\n{"error":"retry"}';
               if (args.id !== "id5") throw "wrong request";
               return 'HTTP 401\n{"error":{"code":"token_revoked","message":"private <b>secret</b>"}}\n';
             case "metrics": {
@@ -277,7 +284,9 @@ export async function desktop(page: Page, options: Scenario = {}) {
                     ? "cancelled"
                     : "completed",
                 text: failed ? "" : cancelled ? "Hello " : "Hello world",
-                request: "POST /v1/responses HTTP/1.1\r\n\r\n" + args.prompt,
+                request:
+                  "POST /v1/responses HTTP/1.1\r\ncontent-type: application/json\r\n\r\n" +
+                  JSON.stringify({ input: args.prompt, stream: true }),
                 response: failed
                   ? "HTTP/1.1 409 Conflict\r\n\r\nrequest_rejected"
                   : "HTTP/1.1 200 OK\r\n\r\ndata: partial\n\ndata: completed\n\n",

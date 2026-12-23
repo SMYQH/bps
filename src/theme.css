@@ -815,10 +815,58 @@ input[aria-invalid="true"] {
 dialog.raw-exchange {
   width: min(940px, 92%);
 }
-.raw-exchange pre {
-  height: 55vh;
-  max-height: none;
+.message-view {
+  margin-top: 8px;
+  max-height: 52vh;
+  overflow: auto;
+}
+.raw-exchange .message-view {
+  height: min(50vh, 100vh - 300px);
   margin-bottom: 14px;
+}
+.message-view pre {
+  max-height: none;
+  margin-top: 0;
+}
+.message-view h3 {
+  margin: 14px 0 6px;
+}
+.message-params,
+.message-head {
+  padding: 10px 14px;
+  background: var(--soft);
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.message-params {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+}
+.message-params dt {
+  font-size: 12px;
+  color: var(--sub);
+}
+.message-head {
+  white-space: pre-wrap;
+}
+.json-key {
+  color: var(--blue);
+}
+.json-string {
+  color: var(--success);
+}
+.json-number {
+  color: light-dark(#a04a07, #ffba79);
+}
+.json-boolean {
+  color: light-dark(#7836aa, #d6a5ff);
+}
+.json-null {
+  color: var(--sub);
+  font-style: italic;
 }
 .raw-exchange small {
   overflow-wrap: anywhere;

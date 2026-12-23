@@ -201,6 +201,11 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS request_errors(
             request_id TEXT PRIMARY KEY REFERENCES requests(id) ON DELETE CASCADE,
             detail TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS request_successes(
+            request_id TEXT PRIMARY KEY REFERENCES requests(id) ON DELETE CASCADE,
+            request TEXT NOT NULL,
+            response TEXT NOT NULL
         )",
         )
         .map_err(|_| IO)?;

@@ -129,7 +129,8 @@ impl Store {
         };
         args.extend([&limit as &dyn rusqlite::ToSql, &q.offset]);
         let mut stmt = self.db.prepare(&format!("SELECT r.id,r.at,r.account,r.model,r.outcome,r.ms,r.first_ms,r.input,r.output,r.test,r.cached_input,
-            EXISTS(SELECT 1 FROM request_errors WHERE request_id=r.id)
+            EXISTS(SELECT 1 FROM request_errors WHERE request_id=r.id),
+            EXISTS(SELECT 1 FROM request_successes WHERE request_id=r.id)
             {filter} {boundary} ORDER BY r.at DESC, r.rowid DESC LIMIT ? OFFSET ?")).map_err(|_| IO)?;
         result.rows = stmt
             .query_map(args.as_slice(), |r| {
@@ -147,6 +148,8 @@ impl Store {
                     cached_input: r.get(10)?,
                     has_upstream_error: r.get(11)?,
                     upstream_error: None,
+                    has_success: r.get(12)?,
+                    success: None,
                 })
             })
             .map_err(|_| IO)?

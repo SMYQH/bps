@@ -67,20 +67,73 @@ test("dashboard uses aggregated counts and updates chart range", async ({
   await button(page, "View all").click();
   await expect(page.locator("h1")).toHaveText("Request logs");
 });
-test("request logs display the original error as text on demand", async ({
+test("request logs separate parameters, highlight JSON and preserve the original", async ({
   page,
 }) => {
   await desktop(page);
   await openPage(page, "Request logs");
-  await button(page, "HTTP 401 token_revoked").click();
+  await button(page, "HTTP 401 token_revoked · Details").click();
   const dialog = page.getByRole("dialog");
   await expect(dialog).toBeVisible();
-  await expect(dialog.locator("pre")).toHaveText(
-    'HTTP 401\n{"error":{"code":"token_revoked","message":"private <b>secret</b>"}}\n',
-    { useInnerText: false },
+  const params = dialog.getByRole("group", { name: "Request parameters" });
+  await expect(params).toContainText("gpt-6.2-sol");
+  await expect(params).toContainText("Research");
+  await expect(params).not.toContainText("private");
+  const json = dialog.getByRole("group", { name: "JSON content" });
+  await expect(json).not.toContainText("HTTP 401");
+  await expect(dialog.getByText("HTTP 401", { exact: true })).toBeVisible();
+  await expect(json.locator(".json-key").first()).toHaveText('"error"');
+  await expect(json.locator(".json-string").last()).toHaveText(
+    '"private <b>secret</b>"',
   );
+  await expect(json.locator("b")).toHaveCount(0);
+  expect(await json.textContent()).toContain('\n    "code": "token_revoked"');
+  const raw =
+    'HTTP 401\n{"error":{"code":"token_revoked","message":"private <b>secret</b>"}}\n';
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, "clipboard", {
+      value: {
+        writeText: async (text: string) => ((window as any).copied = text),
+      },
+    });
+  });
+  await button(page, "Copy error").click();
+  expect(await page.evaluate(() => (window as any).copied)).toBe(raw);
+  await button(page, "Original").click();
+  expect(await dialog.locator("pre").textContent()).toBe(raw);
   await dialog.getByRole("button", { name: "Close" }).click();
   await expect(dialog).toBeHidden();
+});
+test("success details separate request and final response and keep retry errors", async ({
+  page,
+}) => {
+  await desktop(page);
+  await openPage(page, "Request logs");
+  const links = button(page, "ok · Details");
+  await expect(links).toHaveCount(20);
+  expect(await calls(page, "success_detail")).toHaveLength(0);
+  await links.first().click();
+  const dialog = page.getByRole("dialog", { name: "Request details" });
+  const json = dialog.getByRole("group", { name: "JSON content" });
+  await expect(
+    dialog.getByRole("group", { name: "Request parameters" }),
+  ).toContainText("id1");
+  await expect(json.locator(".json-boolean")).toHaveText("true");
+  await expect(json).not.toContainText("world");
+  await button(page, "Original").click();
+  await expect(dialog.locator("pre")).toHaveText(
+    '{ "input": "hello", "stream": true }',
+  );
+  await button(page, "Final response").click();
+  await expect(json.locator(".json-string").last()).toHaveText('"world"');
+  await expect(json).not.toContainText("hello");
+  await expect(button(page, "Upstream error")).toHaveCount(0);
+  await button(page, "Close").click();
+  await links.nth(1).click();
+  await button(page, "Upstream error").click();
+  await expect(json).toContainText("retry");
+  await button(page, "Request").click();
+  await expect(json).toContainText("hello");
 });
 test("accounts explain rejected grants and paused renewal", async ({
   page,
@@ -381,7 +434,14 @@ test("API test keeps successful turns, inspects each exchange and starts fresh",
   ]);
   const dialog = page.getByRole("dialog");
   await button(page, "Raw request").first().click();
-  await expect(dialog.locator("pre")).toContainText("first");
+  const params = dialog.getByRole("group", { name: "Request parameters" });
+  await expect(params).toContainText("POST /v1/responses HTTP/1.1");
+  await expect(params).toContainText("content-type: application/json");
+  await expect(params).not.toContainText("first");
+  const body = dialog.getByRole("group", { name: "JSON content" });
+  await expect(body).toContainText("first");
+  await expect(body.locator(".json-boolean")).toHaveText("true");
+  await expect(body).not.toContainText("POST");
   await button(page, "Upstream WebSocket").click();
   await expect(dialog.locator("pre")).toHaveText("ws first");
   await button(page, "Response").click();

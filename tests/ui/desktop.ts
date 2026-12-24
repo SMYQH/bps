@@ -61,7 +61,7 @@ export async function desktop(page: Page, options: Scenario = {}) {
       sent: null,
       backup: true,
       portable: true,
-      version: "0.2.0",
+      version: "0.2.1",
       dir: "C:/Users/Developer/Documents/Smarter GPT/data",
       autostart: false,
       status: { abc123: [0, 0, false] },

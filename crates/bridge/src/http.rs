@@ -131,12 +131,37 @@ struct Run {
     trace: Option<Capture>,
     response_id: Option<String>,
     upstream_terminal: bool,
+    // Fields drop in declaration order. Release capacity before reporting.
     lease: Lease,
+    log: RequestLog,
+}
+struct RequestLog {
     started: Instant,
     row: Summary,
     report: Report,
 }
-impl Drop for Run {
+#[test]
+fn capacity_is_available_when_reporting_starts() {
+    let pool = Pool::default();
+    pool.replace(vec![crate::scheduler::Route {
+        id: "one".into(),
+        token: "test".into(),
+        weight: 1,
+        expires: None,
+    }]);
+    drop(Run {
+        trace: None,
+        response_id: None,
+        upstream_terminal: false,
+        lease: pool.reserve(None, &[], 1).unwrap(),
+        log: RequestLog {
+            started: Instant::now(),
+            row: Summary::default(),
+            report: Arc::new(move |_| assert_eq!(pool.active(), 0)),
+        },
+    });
+}
+impl Drop for RequestLog {
     fn drop(&mut self) {
         self.row.ms = self.started.elapsed().as_millis() as i64;
         (self.report)(std::mem::take(&mut self.row))
@@ -425,13 +450,15 @@ async fn respond(State(b): State<Bridge>, h: HeaderMap, request: Request) -> Res
         trace,
         response_id: None,
         upstream_terminal: false,
-        row: Summary {
-            account: lease.id.clone(),
-            ..row
+        log: RequestLog {
+            row: Summary {
+                account: lease.id.clone(),
+                ..row
+            },
+            started,
+            report: b.report.clone(),
         },
-        started,
         lease,
-        report: b.report.clone(),
     };
     let mut retried = false;
     let mut ws = loop {
@@ -450,7 +477,7 @@ async fn respond(State(b): State<Bridge>, h: HeaderMap, request: Request) -> Res
                         retry,
                         ref detail,
                     } => {
-                        run.row.add_upstream_error(detail);
+                        run.log.row.add_upstream_error(detail);
                         if let Some(trace) = &run.trace {
                             trace.lock().unwrap().frame(detail);
                         }
@@ -473,16 +500,16 @@ async fn respond(State(b): State<Bridge>, h: HeaderMap, request: Request) -> Res
                         Some(&run.lease.id),
                     ) {
                         retried = true;
-                        run.row.account = next.id.clone();
+                        run.log.row.account = next.id.clone();
                         run.lease = next;
                         continue;
                     }
                 }
                 if matches!(failure, HandshakeError::Rejected) {
-                    run.row.outcome = "request_rejected".into();
+                    run.log.row.outcome = "request_rejected".into();
                     return error(409, "request_rejected");
                 }
-                run.row.outcome = match failure {
+                run.log.row.outcome = match failure {
                     HandshakeError::Http { detail, .. } => handshake_outcome(&detail),
                     _ => format!("HTTP {status}"),
                 };
@@ -510,14 +537,14 @@ async fn respond(State(b): State<Bridge>, h: HeaderMap, request: Request) -> Res
             r = pump(&mut ws, q, &tx, &mut run, payload) => r,
         };
         if let Err(reason) = result {
-            run.row.outcome = reason.into();
+            run.log.row.outcome = reason.into();
             let reason = Prepared::client_error(reason);
             let code = if reason == "limited" {
                 "rate_limit_exceeded"
             } else {
                 public_code(reason).unwrap_or("server_error")
             };
-            let id = run.response_id.as_deref().unwrap_or(&run.row.id);
+            let id = run.response_id.as_deref().unwrap_or(&run.log.row.id);
             let failed = json!({"type":"response.failed","response":{"id":id,"status":"failed","error":{"code":code,"message":reason}}});
             let _ = timeout(Duration::from_secs(2), tx.send(failed)).await;
         }
@@ -706,7 +733,7 @@ async fn pump(
         let (v, raw) = next_event(
             ws,
             Duration::from_secs(180),
-            &mut run.row,
+            &mut run.log.row,
             run.trace.as_ref(),
         )
         .await?;
@@ -722,11 +749,11 @@ async fn pump(
         );
         if run.upstream_terminal {
             let usage = &v["response"]["usage"];
-            run.row.input = usage["input_tokens"].as_i64();
-            run.row.cached_input = usage["input_tokens_details"]["cached_tokens"]
+            run.log.row.input = usage["input_tokens"].as_i64();
+            run.log.row.cached_input = usage["input_tokens_details"]["cached_tokens"]
                 .as_i64()
-                .filter(|&n| n >= 0 && run.row.input.is_some_and(|input| n <= input));
-            run.row.output = usage["output_tokens"].as_i64();
+                .filter(|&n| n >= 0 && run.log.row.input.is_some_and(|input| n <= input));
+            run.log.row.output = usage["output_tokens"].as_i64();
         }
         let errors = [&v["response"]["error"], &v["error"], &v];
         let failed = match v["type"].as_str() {
@@ -740,7 +767,7 @@ async fn pump(
             _ => false,
         };
         if failed {
-            run.row.add_upstream_error(&raw);
+            run.log.row.add_upstream_error(&raw);
             let retry = errors.iter().find_map(|err| err["retry_after"].as_u64());
             if errors.iter().any(|err| err["code"] == "request_rejected") {
                 run.lease.reject(retry);
@@ -764,9 +791,9 @@ async fn pump(
             if event["type"]
                 .as_str()
                 .is_some_and(|s| s.ends_with(".delta"))
-                && run.row.first_ms.is_none()
+                && run.log.row.first_ms.is_none()
             {
-                run.row.first_ms = Some(run.started.elapsed().as_millis() as i64)
+                run.log.row.first_ms = Some(run.log.started.elapsed().as_millis() as i64)
             }
             let outcome = match event["type"].as_str() {
                 Some("response.completed") => Some("ok"),
@@ -780,13 +807,13 @@ async fn pump(
                 .map_err(|_| "slow_client")?
                 .map_err(|_| "cancelled")?;
             if let Some(value) = outcome {
-                run.row.outcome = value.into();
+                run.log.row.outcome = value.into();
                 if let Some(response) = response {
-                    run.row.success = Some(Exchange {
+                    run.log.row.success = Some(Exchange {
                         request: String::from_utf8_lossy(&payload).into_owned(),
                         response,
                     });
-                    run.row.has_success = true;
+                    run.log.row.has_success = true;
                 }
                 return Ok(());
             }

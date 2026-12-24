@@ -1,6 +1,13 @@
 import { expect, test } from "vitest";
 import { parseMessage } from "./message";
 
+test("formats large strings without exhausting the regexp stack", () => {
+  const text = "x".repeat(8 * 1024 * 1024);
+  const raw = JSON.stringify({ input: text });
+  expect(parseMessage(raw).json).toBe(true);
+  expect(render("POST /v1/responses HTTP/1.1\r\n\r\n" + raw)).toContain(text);
+});
+
 function render(raw: string) {
   return parseMessage(raw)
     .parts.map((part) => (typeof part === "string" ? part : part.text))

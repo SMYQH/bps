@@ -16,20 +16,25 @@ impl storage::Account {
 }
 
 impl Store {
-    pub(super) fn routes(&self) -> Result<Vec<Route>> {
-        Ok(self
-            .accounts()?
-            .into_iter()
-            .filter(|a| a.enabled && !a.duplicate)
-            .filter_map(|a| {
-                Some(Route {
-                    id: a.id,
-                    weight: a.weight,
-                    expires: a.expires,
-                    token: a.auth?.token,
+    pub(super) fn snapshot(
+        &self,
+        publish: impl FnOnce(Vec<Route>),
+    ) -> Result<Vec<storage::Account>> {
+        let rows = self.accounts()?;
+        publish(
+            rows.iter()
+                .filter(|a| a.enabled && !a.duplicate)
+                .filter_map(|a| {
+                    Some(Route {
+                        id: a.id.clone(),
+                        weight: a.weight,
+                        expires: a.expires,
+                        token: a.auth.as_ref()?.token.clone(),
+                    })
                 })
-            })
-            .collect())
+                .collect(),
+        );
+        Ok(rows)
     }
 
     fn claim_refresh(&self, id: &str) -> Result<Option<Value>> {
@@ -61,7 +66,7 @@ pub(super) async fn renew(
     let key = refresh_key(&old);
     let saved = result.and_then(|next| {
         store.save_refresh(id, &old, &next)?;
-        pool.replace(store.routes()?);
+        store.snapshot(|routes| pool.replace(routes))?;
         Ok(next["refresh_token"] != old["refresh_token"])
     });
     match saved {
@@ -85,7 +90,10 @@ pub(super) async fn run(
     notify: impl Fn(&'static str),
 ) {
     while !stop.is_cancelled() {
-        let accounts = store.lock().unwrap().accounts();
+        let accounts = store
+            .lock()
+            .unwrap()
+            .snapshot(|routes| pool.replace(routes));
         match accounts {
             Ok(rows) => {
                 for row in rows.into_iter().filter(storage::Account::due) {
@@ -119,6 +127,25 @@ mod tests {
         let mut store = Store::open(dir.path().into()).unwrap();
         let id = store.add(grant("old"), None).unwrap();
         (dir, Desktop::new(store, true).unwrap(), id)
+    }
+
+    #[tokio::test]
+    async fn worker_withdraws_deleted_grants_without_a_renewal() {
+        let (dir, d, id) = fixture();
+        std::fs::remove_file(dir.path().join("accounts").join(format!("{id}.json"))).unwrap();
+        let stop = CancellationToken::new();
+        let worker = run(
+            d.store.clone(),
+            d.pool.clone(),
+            stop.clone(),
+            async |_| panic!("refresh"),
+            |e| panic!("{e}"),
+        );
+        tokio::join!(worker, async {
+            tokio::task::yield_now().await;
+            stop.cancel()
+        });
+        assert!(d.pool.status().is_empty());
     }
 
     #[tokio::test]

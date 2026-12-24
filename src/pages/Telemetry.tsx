@@ -397,12 +397,19 @@ function Table({
         ? await invoke<{ request: string; response: string }>(
             "success_detail",
             args,
-          )
+          ).catch((e) => {
+            if (e === "detail_expired" && row.has_upstream_error) return null;
+            throw e;
+          })
         : null;
       const upstream = row.has_upstream_error
         ? await invoke<string>("upstream_error", args)
         : undefined;
-      setDetail({ row, ...exchange, error: upstream });
+      setDetail({
+        row: { ...row, has_success: !!exchange },
+        ...exchange,
+        error: upstream,
+      });
       setPart(exchange ? "request" : "error");
       setCopied(false);
       modal.current?.showModal();

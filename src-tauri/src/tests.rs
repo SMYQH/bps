@@ -1,5 +1,27 @@
 use super::*;
 #[test]
+fn cleared_messages_do_not_remain_in_database_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = storage::Store::open(dir.path().into()).unwrap();
+    let marker = "test-only-private-content";
+    s.record(&bridge::Summary {
+        id: "one".into(),
+        at: chrono::Utc::now().timestamp_millis(),
+        upstream_error: Some(marker.repeat(4096)),
+        ..Default::default()
+    })
+    .unwrap();
+    let contains = || {
+        std::fs::read(dir.path().join("smarter-gpt.db"))
+            .unwrap()
+            .windows(marker.len())
+            .any(|v| v == marker.as_bytes())
+    };
+    assert!(contains());
+    s.db.execute("DELETE FROM requests", []).unwrap();
+    assert!(!contains());
+}
+#[test]
 fn upgrade_only_adds_luna_to_untouched_defaults_once() {
     for customized in [false, true] {
         let dir = tempfile::tempdir().unwrap();

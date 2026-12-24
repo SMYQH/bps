@@ -200,7 +200,24 @@ pub fn has_backup(s: &Store) -> Result<bool> {
     let Ok(target) = path().and_then(|f| canonical_target(&f)) else {
         return Ok(false);
     };
-    Ok(s.get(&backup_key(&target)?)?.is_some())
+    Ok(active_backup(s, &target)?.is_some())
+}
+// A pending pointer survives termination between replacing the TOML and
+// committing the new restore point. A failed write keeps the previous one.
+fn active_backup(s: &Store, target: &std::path::Path) -> Result<Option<String>> {
+    let key = backup_key(target)?;
+    let pending = format!("{key}:pending");
+    if let Some(value) = s.get(&pending)? {
+        let (id, hash) = value.split_once(':').ok_or(IO)?;
+        let tx = s.db.unchecked_transaction().map_err(|_| IO)?;
+        if revision(read(target)?.as_deref(), None) == hash {
+            s.set(&key, id)?;
+        }
+        tx.execute("DELETE FROM settings WHERE key=?", [pending])
+            .map_err(|_| IO)?;
+        tx.commit().map_err(|_| IO)?;
+    }
+    s.get(&key)
 }
 fn change(s: &Store, file: &std::path::Path, restore: bool, rev: Option<String>) -> Result<Value> {
     if s.get("mode")?.as_deref() == Some("cc") {
@@ -208,13 +225,14 @@ fn change(s: &Store, file: &std::path::Path, restore: bool, rev: Option<String>)
     }
     let target = canonical_target(file)?;
     let key = backup_key(&target)?;
+    let active = active_backup(s, &target)?;
     let before = read(&target)?;
     let cfg = s.config()?;
     let backup = s.dir.join("backups");
     let mut conflict = false;
     let mut removed_auth = false;
     let after = if restore {
-        let id = s.get(&key)?.ok_or("no_backup")?;
+        let id = active.ok_or("no_backup")?;
         let id = uuid::Uuid::parse_str(&id).map_err(|_| IO)?;
         let stored: Backup =
             serde_json::from_slice(&fs::read(backup.join(format!("{id}.json"))).map_err(|_| IO)?)
@@ -274,6 +292,10 @@ fn change(s: &Store, file: &std::path::Path, restore: bool, rev: Option<String>)
         if canonical_target(file)? != target || read(&target)? != before {
             return Err("stale");
         }
+        // Keep the damaged copy for manual recovery without replacing the valid restore point.
+        if !invalid_current {
+            s.set(&format!("{key}:pending"), &format!("{id}:{}", record.hash))?;
+        }
         if let Some(text) = after.as_ref() {
             atomic(&target, text.as_bytes())?
         } else {
@@ -282,9 +304,8 @@ fn change(s: &Store, file: &std::path::Path, restore: bool, rev: Option<String>)
         if read(&target)? != after {
             return Err(IO);
         }
-        // Keep the damaged copy for manual recovery without replacing the valid restore point.
         if !invalid_current {
-            s.set(&key, &id)?;
+            active_backup(s, &target)?;
         }
     }
     Ok(preview)
@@ -571,6 +592,49 @@ Trace = "TRACE_VAR"
         );
         apply(&store, &file, true);
         assert_eq!(read(&file).unwrap().unwrap(), original);
+    }
+    #[test]
+    fn backup_registration_failure_leaves_target_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path().join("local")).unwrap();
+        let file = dir.path().join("config.toml");
+        fs::write(&file, "model = 'original'").unwrap();
+        let preview = change(&s, &file, false, None).unwrap();
+        s.db.execute_batch(
+            "CREATE TRIGGER fail_backup BEFORE INSERT ON settings
+          WHEN NEW.key LIKE 'backup:%' BEGIN SELECT RAISE(ABORT,'full'); END;",
+        )
+        .unwrap();
+        assert!(change(
+            &s,
+            &file,
+            false,
+            Some(preview["revision"].as_str().unwrap().into())
+        )
+        .is_err());
+        assert_eq!(fs::read_to_string(file).unwrap(), "model = 'original'");
+    }
+    #[test]
+    fn pending_backup_recovers_after_interrupted_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("local");
+        let s = Store::open(data.clone()).unwrap();
+        let file = dir.path().join("config.toml");
+        fs::write(&file, "model = 'original'").unwrap();
+        let preview = change(&s, &file, false, None).unwrap();
+        s.db.execute_batch(
+            "CREATE TEMP TRIGGER fail_publication BEFORE INSERT ON settings
+             WHEN NEW.key LIKE 'backup:%' AND NEW.key NOT LIKE '%:pending'
+             BEGIN SELECT RAISE(ABORT,'full'); END;",
+        )
+        .unwrap();
+        let rev = preview["revision"].as_str().unwrap().to_owned();
+        assert_eq!(change(&s, &file, false, Some(rev)), Err(IO));
+        assert_ne!(fs::read_to_string(&file).unwrap(), "model = 'original'");
+        drop(s);
+        let reopened = Store::open(data).unwrap();
+        apply(&reopened, &file, true);
+        assert_eq!(fs::read_to_string(file).unwrap(), "model = 'original'");
     }
     #[test]
     fn failed_restore_keeps_original_backup_for_retry() {

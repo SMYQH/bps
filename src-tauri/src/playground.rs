@@ -57,8 +57,12 @@ impl TestResult {
                     delta(s);
                 }
             }
-            Some("response.completed") => {
-                self.status = "completed";
+            Some("response.completed" | "response.incomplete") => {
+                self.status = if v["type"] == "response.completed" {
+                    "completed"
+                } else {
+                    "incomplete"
+                };
                 // The final message may include text that never appeared as deltas.
                 let mut text = String::new();
                 if let Some(output) = v["response"]["output"].as_array() {
@@ -78,7 +82,6 @@ impl TestResult {
                     self.text = text
                 }
             }
-            Some("response.incomplete") => self.status = "incomplete",
             Some("response.failed" | "error") => self.status = "failed",
             _ => {}
         }
@@ -208,6 +211,14 @@ mod tests {
     use super::*;
     use axum::{routing::post, Router};
 
+    #[test]
+    fn incomplete_snapshot_keeps_partial_message() {
+        let mut result = TestResult::default();
+        result.event(br#"data: {"type":"response.incomplete","response":{"output":[{"type":"message","content":[{"text":"partial"}]}]}}"#, &mut |_| {});
+        assert_eq!(result.status, "incomplete");
+        assert_eq!(result.text, "partial");
+    }
+
     #[tokio::test]
     async fn captures_sent_history_and_entire_sse_even_after_completed() {
         const EVENTS: &str = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"你\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"你好\"}]}]}}\n\n: trailing data\n\n";
@@ -273,7 +284,7 @@ mod tests {
         let worker = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut buf = [0; 4096];
-            socket.read(&mut buf).await.unwrap();
+            assert!(socket.read(&mut buf).await.unwrap() > 0);
             socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").await.unwrap();
             let split = EVENT.find('你').unwrap() + 1;
             socket.write_all(&EVENT.as_bytes()[..split]).await.unwrap();

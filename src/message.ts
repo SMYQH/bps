@@ -18,10 +18,18 @@ function jsonParts(input: string): Part[] | null {
   const parts: Part[] = [];
   let indent = "";
   let punctuation = "";
-  const tokens = /"(?:\\.|[^"\\])*"|\{\s*\}|\[\s*\]|[{}\[\],:]|[\w.+-]+/g;
+  const tokens = /"|\{\s*\}|\[\s*\]|[{}\[\],:]|[\w.+-]+/g;
   let count = 0;
-  for (const match of text.matchAll(tokens)) {
-    const value = match[0];
+  for (let match; (match = tokens.exec(text));) {
+    let value = match[0];
+    // JSON.parse already checked escapes. Scan large strings without regexp backtracking.
+    if (value === '"') {
+      let end = tokens.lastIndex;
+      while (end < text.length && text[end] !== '"')
+        end += text[end] === "\\" ? 2 : 1;
+      tokens.lastIndex = end + 1;
+      value = text.slice(match.index, tokens.lastIndex);
+    }
     // Bound indentation and DOM size for unusually deep or dense payloads.
     if (indent.length > 200 || ++count > maxTokens) return null;
     if (value === "{" || value === "[") {

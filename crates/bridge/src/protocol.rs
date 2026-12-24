@@ -11,6 +11,8 @@ type Catalog = BTreeMap<String, Tool>;
 struct Tool {
     #[serde(skip)]
     namespace: String,
+    #[serde(skip)]
+    validator: Option<jsonschema::Validator>,
     definition: V,
 }
 
@@ -35,6 +37,7 @@ impl Tool {
         });
         Self {
             namespace: namespace.into(),
+            validator: None,
             definition,
         }
     }
@@ -260,7 +263,7 @@ pub fn prepare(src: &V, model: &str, default_effort: &str) -> Result<Prepared> {
         catalog(&src["tools"], "", &mut tools)?
     }
     let mut items = vec![];
-    let mut seen = HashSet::new();
+    let mut unanswered = BTreeMap::new();
     let mut history_effort = None;
     let mut iteration = 1;
     if let Some(s) = src["input"].as_str() {
@@ -294,13 +297,13 @@ pub fn prepare(src: &V, model: &str, default_effort: &str) -> Result<Prepared> {
                     json!({"type":"reasoning","summary":[],"encrypted_content":v["encrypted_content"]})
                 }
                 "function_call" | "custom_tool_call" => {
-                    if !seen.insert(id) {
+                    if unanswered.insert(id, kind).is_some() {
                         return Err(INVALID);
                     }
                     native_call(v)?
                 }
                 "function_call_output" | "custom_tool_call_output" => {
-                    if !seen.remove(id) {
+                    if unanswered.remove(id) != kind.strip_suffix("_output") {
                         return Err("missing_call");
                     }
                     iteration += 1;
@@ -330,6 +333,14 @@ pub fn prepare(src: &V, model: &str, default_effort: &str) -> Result<Prepared> {
                 _ => return Err(INVALID),
             };
             items.push(item)
+        }
+    }
+    if !unanswered.is_empty() {
+        return Err(INVALID);
+    }
+    for tool in tools.values_mut() {
+        if tool.definition["type"] == "function" && tool.definition["strict"] == true {
+            tool.validator = Some(validator_for(&tool.definition["parameters"])?);
         }
     }
     let explicit = src["reasoning"]["effort"]
@@ -532,10 +543,10 @@ impl Prepared {
             item["input"] = json!(args.as_str().ok_or(BAD)?)
         } else {
             let args = object(&args)?;
-            if t["strict"] == true
-                && !validator_for(&t["parameters"])
-                    .map_err(|_| BAD)?
-                    .is_valid(&args)
+            if tool
+                .validator
+                .as_ref()
+                .is_some_and(|schema| !schema.is_valid(&args))
             {
                 return Err(BAD);
             }
@@ -631,14 +642,26 @@ impl Prepared {
                 return Err("invalid_output/status");
             }
             let mut emitted = HashSet::new();
-            let output = e["response"]["output"]
-                .as_array_mut()
+            let output = e
+                .get_mut("response")
+                .and_then(|r| r.get_mut("output"))
+                .and_then(V::as_array_mut)
                 .ok_or("invalid_output/output_array")?;
             if !self.parallel_tool_calls && output.iter().filter(|item| tool(item)).nth(1).is_some()
             {
                 return Err("invalid_output/parallel_calls");
             }
             if let Some(structured) = &self.structured {
+                // Preserve progress on tool-only turns. When returning an answer,
+                // emit only the message parts covered by its schema.
+                let tool_turn = output.iter().any(tool);
+                if !tool_turn
+                    || output
+                        .iter()
+                        .any(|v| v["type"] == "message" && v["phase"] == "final_answer")
+                {
+                    output.retain(|v| v["type"] != "message" || final_message(v, tool_turn));
+                }
                 validate_answer(&structured.validator, output)
                     .map_err(|_| "invalid_output/structured_answer")?;
             }
@@ -685,6 +708,9 @@ impl Prepared {
     }
 }
 
+fn final_message(item: &V, tool_turn: bool) -> bool {
+    item["phase"] == "final_answer" || (!tool_turn && item["phase"] != "commentary")
+}
 fn validate_answer(schema: &jsonschema::Validator, output: &[V]) -> Result<()> {
     let mut answer = String::new();
     let mut refusal = false;
@@ -692,8 +718,7 @@ fn validate_answer(schema: &jsonschema::Validator, output: &[V]) -> Result<()> {
     let mut has_answer = false;
     for item in output.iter().filter(|item| item["type"] == "message") {
         // Tool turns may include progress text. An explicit final answer still needs validation.
-        let final_message =
-            item["phase"] == "final_answer" || (!tool_turn && item["phase"] != "commentary");
+        let final_message = final_message(item, tool_turn);
         has_answer |= final_message;
         for part in item["content"].as_array().ok_or(BAD)? {
             match field(part, "type") {

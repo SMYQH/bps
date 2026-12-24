@@ -33,7 +33,10 @@ stream_max_retries = 0
         (root/"config.toml").write_text(config)
         env={k:v for k,v in os.environ.items() if k.lower() in ('path','systemroot','temp','tmp','localappdata','appdata','comspec','pathext','userprofile')}
         env.update(CODEX_HOME=folder,SMARTER_GPT_API_KEY='synthetic')
-        result=subprocess.run(['codex','exec','--skip-git-repo-check','--ephemeral','--sandbox','read-only','OK'],cwd=folder,env=env,capture_output=True,timeout=35)
+        result=subprocess.run(
+            ['codex','exec','--skip-git-repo-check','--ephemeral','--sandbox','read-only','OK'],
+            cwd=folder,env=env,stdin=subprocess.DEVNULL,capture_output=True,timeout=35,
+        )
         print(events, result.returncode, flush=True)
         if result.returncode: print(result.stderr.decode(errors='replace')[-800:])
         assert events==[('/v1/responses',True,key,None)] and result.returncode==0

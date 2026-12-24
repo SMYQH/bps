@@ -16,11 +16,14 @@ pub fn client(proxy: &str) -> Result<reqwest::Client> {
         .connect_timeout(std::time::Duration::from_secs(20));
     if !proxy.is_empty() {
         let url = reqwest::Url::parse(proxy).map_err(|_| "invalid_proxy")?;
-        if !matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h") || url.host().is_none()
+        // hyper-util silently skips proxies it cannot parse as HTTP URIs.
+        if !matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h")
+            || url.host().is_none()
+            || url.as_str().parse::<axum::http::Uri>().is_err()
         {
             return Err("invalid_proxy");
         }
-        b = b.proxy(reqwest::Proxy::all(proxy).map_err(|_| "invalid_proxy")?);
+        b = b.proxy(reqwest::Proxy::all(url).map_err(|_| "invalid_proxy")?);
     }
     b.build().map_err(|_| "invalid_proxy")
 }

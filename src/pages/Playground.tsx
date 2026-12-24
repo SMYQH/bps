@@ -18,8 +18,40 @@ type Result = Exchange & {
   status: "completed" | "incomplete" | "failed" | "cancelled";
   upstream: Exchange;
 };
-type Turn = { prompt: string; model: string; result: Result };
+type Turn = {
+  prompt: string;
+  model: string;
+  result: Pick<Result, "text" | "status">;
+  raw?: Result;
+};
 type Part = keyof Exchange;
+type Inspection = { turn: { model: string; result: Result }; part: Part };
+
+// Keep conversation context, but bound copies of cumulative HTTP and WebSocket payloads.
+function appendTurn(
+  turns: Turn[],
+  prompt: string,
+  model: string,
+  raw: Result,
+): Turn[] {
+  const next = [
+    ...turns,
+    { prompt, model, raw, result: { text: raw.text, status: raw.status } },
+  ];
+  let remaining = 16 * 1024 * 1024;
+  for (let i = next.length - 1; i >= 0; i--) {
+    const capture = next[i].raw;
+    if (!capture) break;
+    remaining -=
+      capture.request.length +
+      capture.response.length +
+      capture.upstream.request.length +
+      capture.upstream.response.length;
+    if (next.length - i > 20 || (remaining < 0 && i < next.length - 1))
+      next[i] = { ...next[i], raw: undefined };
+  }
+  return next;
+}
 
 function Inspector({
   turn,
@@ -27,11 +59,10 @@ function Inspector({
   close,
   t,
   error,
-}: Pick<PageProps, "t" | "error"> & {
-  turn: Turn;
-  part: Part;
-  close: () => void;
-}) {
+}: Pick<PageProps, "t" | "error"> &
+  Inspection & {
+    close: () => void;
+  }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [source, setSource] = useState<"local" | "upstream">("local");
   const [view, setView] = useState(part);
@@ -116,20 +147,20 @@ function Inspector({
 
 export function Playground({ s, t, run, error }: PageProps) {
   const [prompt, setPrompt] = useState("");
-  const [selected, choose] = useState(s.config.models[0].id);
-  const model = s.config.models.some((m) => m.id === selected)
-    ? selected
-    : s.config.models[0].id;
+  const [selected, choose] = useState<string>();
+  const model =
+    selected && s.config.models.some((m) => m.id === selected)
+      ? selected
+      : s.config.models[0].id;
   const [session, setSession] = useState(() => crypto.randomUUID());
   const [turns, setTurns] = useState<Turn[]>([]);
   const [pending, setPending] = useState<{
     prompt: string;
     text: string;
   } | null>(null);
-  const [inspect, setInspect] = useState<{ turn: Turn; part: Part } | null>(
-    null,
-  );
+  const [inspect, setInspect] = useState<Inspection | null>(null);
   const thread = useRef<HTMLDivElement>(null);
+  const attempt = useRef<{ cancelled: boolean; sent: boolean } | null>(null);
   const stick = useRef(true);
   const editor = useRef<HTMLTextAreaElement>(null);
   const busy = pending !== null;
@@ -160,7 +191,7 @@ export function Playground({ s, t, run, error }: PageProps) {
     editor.current?.focus();
   }
   async function send() {
-    if (busy || !s.running || !prompt.trim()) return;
+    if (attempt.current || !s.running || !prompt.trim()) return;
     const history = turns
       .filter(({ result }) => result.status === "completed" && result.text)
       .map(({ prompt, result }) => ({ user: prompt, assistant: result.text }));
@@ -174,6 +205,8 @@ export function Playground({ s, t, run, error }: PageProps) {
     )
       return;
     stick.current = true;
+    const current = { cancelled: false, sent: false };
+    attempt.current = current;
     setPending({ prompt, text: "" });
     setPrompt("");
     let off: (() => void) | undefined;
@@ -181,17 +214,24 @@ export function Playground({ s, t, run, error }: PageProps) {
       off = await listen<string>("delta", (e) =>
         setPending((prev) => prev && { ...prev, text: prev.text + e.payload }),
       );
+      if (current.cancelled) {
+        setPrompt((prev) => prev || prompt);
+        return;
+      }
+      current.sent = true;
+      choose(model);
       const result = await invoke<Result>("playground", {
         prompt,
         model,
         history,
         session,
       });
-      setTurns((prev) => [...prev, { prompt, model, result }]);
+      setTurns((prev) => appendTurn(prev, prompt, model, result));
     } catch (e) {
       setPrompt((prev) => prev || prompt);
       error(e);
     } finally {
+      attempt.current = null;
       off?.();
       setPending(null);
     }
@@ -233,8 +273,8 @@ export function Playground({ s, t, run, error }: PageProps) {
             <strong>{t("Start a conversation", "开始对话")}</strong>
             <small>
               {t(
-                "Each request includes previous completed turns. View original messages after each turn.",
-                "每次请求携带已完成的历史对话。每轮结束后可查看原始请求和响应。",
+                "Each request includes completed turns. Original messages are available for up to 20 recent turns.",
+                "每次请求携带已完成的历史对话。最多可查看最近 20 轮的原始报文。",
               )}
             </small>
           </div>
@@ -252,12 +292,30 @@ export function Playground({ s, t, run, error }: PageProps) {
               <div className="chat-answer">{turn.result.text}</div>
             )}
             <div className="line chat-actions">
-              <button onClick={() => setInspect({ turn, part: "request" })}>
-                {t("Raw request", "原始请求")}
-              </button>
-              <button onClick={() => setInspect({ turn, part: "response" })}>
-                {t("Raw response", "原始响应")}
-              </button>
+              {turn.raw ? (
+                (["request", "response"] as const).map((part) => {
+                  return (
+                    <button
+                      key={part}
+                      onClick={() => {
+                        if (turn.raw)
+                          setInspect({
+                            turn: { model: turn.model, result: turn.raw },
+                            part,
+                          });
+                      }}
+                    >
+                      {part === "request"
+                        ? t("Raw request", "原始请求")
+                        : t("Raw response", "原始响应")}
+                    </button>
+                  );
+                })
+              ) : (
+                <small>
+                  {t("Original messages expired", "原始报文已过期")}
+                </small>
+              )}
               {turn.result.status !== "completed" && (
                 <small>{t("Excluded from context", "未加入上下文")}</small>
               )}
@@ -296,7 +354,14 @@ export function Playground({ s, t, run, error }: PageProps) {
         </small>
         <div className="line">
           {busy ? (
-            <Button onClick={() => run("cancel_test")}>
+            <Button
+              onClick={() => {
+                const current = attempt.current;
+                if (!current || current.cancelled) return;
+                if (current.sent) void run("cancel_test");
+                else current.cancelled = true;
+              }}
+            >
               <Square />
               {t("Cancel", "取消")}
             </Button>

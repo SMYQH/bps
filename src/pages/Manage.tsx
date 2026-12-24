@@ -28,10 +28,10 @@ function AccountRow({ a, s, run, t }: PageProps & { a: Account }) {
   const [name, setName] = useState(a.label),
     [weight, setWeight] = useState(a.weight);
   const [used, cool, rejected] = s.status[a.id] ?? [0, 0, false];
-  const edit = (enabled: boolean) =>
+  const edit = (enabled: boolean, label: string, weight: number) =>
     run(
       "edit_account",
-      { id: a.id, label: name, enabled, weight },
+      { id: a.id, label, enabled, weight },
       t("Saved", "已保存"),
     );
   return (
@@ -44,7 +44,7 @@ function AccountRow({ a, s, run, t }: PageProps & { a: Account }) {
             {a.invalid
               ? t("Invalid file", "文件无效")
               : a.duplicate
-                ? t("Duplicate token", "令牌重复")
+                ? t("Duplicate credentials", "凭据重复")
                 : expired(a)
                   ? t("Expired", "已过期")
                   : !a.enabled
@@ -63,7 +63,7 @@ function AccountRow({ a, s, run, t }: PageProps & { a: Account }) {
           <input
             type="checkbox"
             checked={a.enabled}
-            onChange={(e) => edit(e.target.checked)}
+            onChange={(e) => edit(e.target.checked, a.label, a.weight)}
           />
           {t("Enabled", "启用")}
         </label>
@@ -119,7 +119,7 @@ function AccountRow({ a, s, run, t }: PageProps & { a: Account }) {
             weight < 1 ||
             weight > 100
           }
-          onClick={() => edit(a.enabled)}
+          onClick={() => edit(a.enabled, name, weight)}
         >
           <Save />
           {t("Save", "保存")}

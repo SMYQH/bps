@@ -3,6 +3,127 @@ use serde_json::json;
 use tempfile::tempdir;
 
 #[test]
+fn failed_config_commit_restores_startup_and_secrets() {
+    let dir = tempdir().unwrap();
+    let s = Store::open(dir.path().into()).unwrap();
+    let enabled = std::cell::Cell::new(false);
+    s.save_secrets(&Secrets::default()).unwrap();
+    let previous_config = s.get("config").unwrap();
+    let before = std::fs::read(dir.path().join("secrets.json")).unwrap();
+    s.db.execute_batch(
+        "CREATE TABLE guard(id INTEGER PRIMARY KEY);
+        CREATE TABLE deferred(id INTEGER REFERENCES guard(id) DEFERRABLE INITIALLY DEFERRED);
+        CREATE TRIGGER fail_commit AFTER INSERT ON settings WHEN NEW.key='config'
+        BEGIN INSERT INTO deferred VALUES(1); END;",
+    )
+    .unwrap();
+    let next = Secrets {
+        key: "changed".into(),
+        ..Default::default()
+    };
+    let result = s.save_settings(
+        &next,
+        "{}",
+        || {
+            enabled.set(true);
+            Ok(())
+        },
+        || {
+            enabled.set(false);
+            Ok(())
+        },
+    );
+    assert!(result.is_err());
+    assert!(!enabled.get());
+    assert_eq!(
+        std::fs::read(dir.path().join("secrets.json")).unwrap(),
+        before
+    );
+    assert!(s.get("key_required").unwrap().is_none());
+    assert_eq!(s.get("config").unwrap(), previous_config);
+}
+
+#[test]
+fn failed_startup_change_preserves_missing_secrets_file() {
+    let dir = tempdir().unwrap();
+    let s = Store::open(dir.path().into()).unwrap();
+    let next = Secrets {
+        key: "changed".into(),
+        ..Default::default()
+    };
+    let result = s.save_settings(&next, "{}", || Err("autostart"), || Ok(()));
+    assert_eq!(result, Err("autostart"));
+    assert!(!dir.path().join("secrets.json").exists());
+    assert!(s.get("config").unwrap().is_none());
+}
+
+#[test]
+fn oversized_settings_cannot_break_restart() {
+    let dir = tempdir().unwrap();
+    let s = Store::open(dir.path().into()).unwrap();
+    let secrets = Secrets {
+        proxy: "x".repeat(2 * 1024 * 1024),
+        ..Default::default()
+    };
+    assert!(s.save_secrets(&secrets).is_err());
+    drop(s);
+    assert!(Store::open(dir.path().into()).is_ok());
+}
+
+#[test]
+fn account_label_matches_html_utf16_limit() {
+    let dir = tempdir().unwrap();
+    let mut s = Store::open(dir.path().into()).unwrap();
+    let id = s.add(json!({"access_token":"abc"}), None).unwrap();
+    s.edit(&id, &"名".repeat(254), true, 1).unwrap();
+    assert!(s.edit(&id, &"😀".repeat(128), true, 1).is_err());
+}
+
+#[test]
+fn different_tokens_for_one_identity_share_capacity() {
+    let dir = tempdir().unwrap();
+    let mut s = Store::open(dir.path().into()).unwrap();
+    s.add(json!({"access_token":"a","account_id":"same"}), None)
+        .unwrap();
+    let second = s.add(json!({"access_token":"b"}), None).unwrap();
+    write_grant(
+        &s.file(&second).unwrap(),
+        &json!({"access_token":"b","account_id":"same"}),
+    )
+    .unwrap();
+    let d = super::Desktop::new(s, true).unwrap();
+    assert_eq!(d.pool.status().len(), 1);
+}
+
+#[test]
+fn atomic_replacement_preserves_protected_file_permissions() {
+    use std::process::Command;
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("external.json");
+    std::fs::write(&file, b"old").unwrap();
+    let acl = |script: &str| {
+        let out = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .env("SG_TEST_FILE", &file)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+    let before = acl("$ErrorActionPreference='Stop'; $p=$env:SG_TEST_FILE; $a=[IO.File]::GetAccessControl($p); $a.SetAccessRuleProtection($true,$true); [IO.File]::SetAccessControl($p,$a); [IO.File]::GetAccessControl($p).AreAccessRulesProtected");
+    assert_eq!(String::from_utf8_lossy(&before).trim(), "True");
+    atomic(&file, b"new").unwrap();
+    assert_eq!(
+        acl("[IO.File]::GetAccessControl($env:SG_TEST_FILE).AreAccessRulesProtected"),
+        before
+    );
+}
+
+#[test]
 fn export_preserves_latest_grant_and_replacement_preserves_label() {
     let dir = tempdir().unwrap();
     let mut store = Store::open(dir.path().join("data")).unwrap();

@@ -9,13 +9,12 @@ tauri-build= { version = "2", features = [] }
 [dependencies]
 tauri = {version="2",features= ["tray-icon", "image-ico"] }
 tauri-plugin-updater= {version="2",default-features=false,features= ["native-tls"] }
-tauri-plugin-autostart="2"
 rfd="0.17"
 bridge= {path="../crates/bridge"}
 rusqlite= {version="0.37",features= ["bundled"] }
 toml_edit="0.23"
 winreg="0.55"
-windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 tempfile.workspace=true
 tokio.workspace=true
 tokio-util.workspace=true
@@ -31,5 +30,6 @@ fs2="0.4"
 axum="0.8"
 
 [dev-dependencies]
+tokio = {workspace=true,features= ["test-util"] }
 minisign-verify="0.3"
 base64="0.22"

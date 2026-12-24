@@ -7,7 +7,7 @@ use std::{
 
 pub(crate) const MAX_RETRY_AFTER_SECONDS: u64 = 7 * 24 * 60 * 60;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Route {
     pub id: String,
     pub token: String,
@@ -49,6 +49,10 @@ pub struct Lease {
 impl Pool {
     pub fn replace(&self, routes: Vec<Route>) {
         let mut s = self.0.lock().unwrap();
+        // Polling unchanged account files must not reset weighted scheduling.
+        if s.routes == routes {
+            return;
+        }
         s.sticky
             .retain(|_, (id, _)| routes.iter().any(|r| r.id == *id));
         // Disabled accounts leave the pool. Keep only a fingerprint during cooldown.
@@ -233,6 +237,20 @@ impl Drop for Lease {
 mod tests {
     use super::*;
 
+    #[test]
+    fn unchanged_snapshot_preserves_round_robin_scores() {
+        let pool = Pool::default();
+        let routes = ["a", "b"].map(|id| Route {
+            id: id.into(),
+            token: id.into(),
+            weight: 1,
+            expires: None,
+        });
+        pool.replace(routes.to_vec());
+        let first = pool.reserve(None, &[], 1).unwrap().id.clone();
+        pool.replace(routes.to_vec());
+        assert_ne!(pool.reserve(None, &[], 1).unwrap().id, first);
+    }
     #[test]
     fn rejection_follows_the_token_across_reloads_and_skips_its_sticky_route() {
         let pool = Pool::default();

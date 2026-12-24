@@ -7,13 +7,15 @@ use bridge::{
     Bridge, Exchange, Model, Summary,
 };
 use serde::{Deserialize, Serialize};
+use startup::Startup;
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tauri_plugin_autostart::ManagerExt;
 use tokio_util::sync::CancellationToken;
+mod logs;
 mod refresh;
+mod startup;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -201,6 +203,7 @@ impl Service {
 }
 pub struct Desktop {
     pub store: Arc<Mutex<Store>>,
+    logs: logs::Writer,
     pub pool: Pool,
     pub service: tokio::sync::Mutex<Service>,
     pub portable: bool,
@@ -211,10 +214,15 @@ pub struct Desktop {
 }
 impl Desktop {
     pub fn new(store: Store, portable: bool) -> Result<Self> {
+        Self::with_prune_interval(store, portable, Duration::from_secs(60))
+    }
+    fn with_prune_interval(store: Store, portable: bool, interval: Duration) -> Result<Self> {
         store.prune()?;
         store.upgrade_default_models()?;
+        let store = Arc::new(Mutex::new(store));
         let d = Self {
-            store: Arc::new(Mutex::new(store)),
+            logs: logs::Writer::start(&store, interval)?,
+            store,
             pool: Pool::default(),
             service: Default::default(),
             portable,
@@ -232,7 +240,7 @@ impl Desktop {
     fn reload_with(&self, publish: impl FnOnce(Vec<Route>)) -> Result<()> {
         // Serialize the snapshot and publication so an older reload cannot restore a removed grant.
         let store = self.store.lock().unwrap();
-        publish(store.routes()?);
+        store.snapshot(publish)?;
         Ok(())
     }
     pub async fn start(&self, app: tauri::AppHandle, consent: bool) -> Result<()> {
@@ -261,7 +269,7 @@ impl Desktop {
         let cancel = CancellationToken::new();
         let stop = CancellationToken::new();
         let signal = stop.clone();
-        let logs = self.store.clone();
+        let logs = self.logs.clone();
         let events = app.clone();
         let b = Bridge {
             client: bridge::client(&secrets.proxy)?,
@@ -272,15 +280,7 @@ impl Desktop {
             models: cfg.models,
             cancel: cancel.clone(),
             capture: self.capture.clone(),
-            report: Arc::new(move |row| {
-                let saved = logs.lock().unwrap().record(&row);
-                if let Some(app) = &events {
-                    if let Err(error) = saved {
-                        let _ = app.emit_to("main", "notice", error);
-                    }
-                    let _ = app.emit_to("main", "request-finished", ());
-                }
-            }),
+            report: Arc::new(move |row| logs.record(row, events.clone())),
         };
         // Headless tests control exchanges explicitly so temporary stores never consume a live RT.
         let renewal = app.map(|app| {
@@ -322,24 +322,28 @@ impl Desktop {
                 server.cancel.cancel();
             }
             let mut task = server.task;
-            let grace = if force || self.pool.active() == 0 {
-                3
-            } else {
-                180
-            };
-            if tokio::time::timeout(Duration::from_secs(grace), &mut task)
-                .await
-                .is_err()
-            {
-                server.cancel.cancel();
-                task.abort();
-                let _ = task.await;
+            // Live streams have their own idle timeout. Limit stalled HTTP
+            // connections only after the last lease drains or on force.
+            loop {
+                if tokio::time::timeout(Duration::from_secs(3), &mut task)
+                    .await
+                    .is_ok()
+                {
+                    break;
+                }
+                if force || self.pool.active() == 0 {
+                    server.cancel.cancel();
+                    task.abort();
+                    let _ = task.await;
+                    break;
+                }
             }
             server.cancel.cancel();
             // Let an in-flight exchange persist its rotated token before exit.
             if let Some(renewal) = server.renewal {
                 let _ = renewal.await;
             }
+            self.logs.flush().await?;
         }
         Ok(())
     }
@@ -350,9 +354,25 @@ pub async fn get_status(app: tauri::AppHandle, d: State<'_, Desktop>) -> Result<
     let running = d.service.lock().await.running();
     let store = d.store.lock().unwrap();
     let secrets = store.secrets()?;
-    Ok(
-        json!({"running":running,"active":d.pool.active(),"status":d.pool.status(),"config":store.config()?,"accounts":store.accounts()?,"portable":d.portable,"key":!secrets.key.is_empty(),"proxy":!secrets.proxy.is_empty(),"defaultProxy":secrets.proxy==storage::DEFAULT_PROXY,"autostart":app.autolaunch().is_enabled().unwrap_or(false),"cc":integrations::detected(),"mode":store.get("mode")?.unwrap_or_else(||"direct".into()),"sent":store.get("sent")?,"backup":integrations::has_backup(&store)?,"version":app.package_info().version.to_string(),"dir":store.dir}),
-    )
+    let accounts = store.snapshot(|routes| d.pool.replace(routes))?;
+    Ok(json!({
+        "running": running,
+        "active": d.pool.active(),
+        "status": d.pool.status(),
+        "config": store.config()?,
+        "accounts": accounts,
+        "portable": d.portable,
+        "key": !secrets.key.is_empty(),
+        "proxy": !secrets.proxy.is_empty(),
+        "defaultProxy": secrets.proxy == storage::DEFAULT_PROXY,
+        "autostart": Startup::read(d.portable).is_ok_and(|v| v.enabled()),
+        "cc": integrations::detected(),
+        "mode": store.get("mode")?.unwrap_or_else(||"direct".into()),
+        "sent": store.get("sent")?,
+        "backup": integrations::has_backup(&store)?,
+        "version": app.package_info().version.to_string(),
+        "dir": store.dir
+    }))
 }
 #[tauri::command]
 pub async fn start_bridge(
@@ -368,7 +388,6 @@ pub async fn stop_bridge(d: State<'_, Desktop>, force: bool) -> Result<()> {
 }
 #[tauri::command]
 pub async fn save(
-    app: tauri::AppHandle,
     d: State<'_, Desktop>,
     config: Config,
     key: Option<String>,
@@ -392,17 +411,14 @@ pub async fn save(
         bridge::client(&proxy)?;
         secrets.proxy = proxy;
     }
-    let auto = app.autolaunch();
-    if auto.is_enabled().map_err(|_| "autostart")? != autostart {
-        (if autostart {
-            auto.enable()
-        } else {
-            auto.disable()
-        })
-        .map_err(|_| "autostart")?;
-    }
-    store.save_secrets(&secrets)?;
-    store.set("config", &serde_json::to_string(&config).map_err(|_| IO)?)
+    let auto = Startup::read(d.portable)?;
+    let config = serde_json::to_string(&config).map_err(|_| IO)?;
+    store.save_settings(
+        &secrets,
+        &config,
+        || auto.apply(autostart),
+        || auto.restore(autostart),
+    )
 }
 #[tauri::command]
 pub async fn success_detail(d: State<'_, Desktop>, id: String) -> Result<Exchange> {
@@ -417,14 +433,8 @@ pub async fn upstream_error(d: State<'_, Desktop>, id: String) -> Result<String>
     store.upstream_error(&id)
 }
 #[tauri::command]
-pub fn clear_logs(d: State<Desktop>) -> Result<()> {
-    d.store
-        .lock()
-        .unwrap()
-        .db
-        .execute("DELETE FROM requests", [])
-        .map_err(|_| IO)?;
-    Ok(())
+pub async fn clear_logs(d: State<'_, Desktop>) -> Result<()> {
+    d.logs.clear().await
 }
 #[tauri::command]
 pub fn cancel_test(d: State<Desktop>) {
@@ -477,6 +487,134 @@ mod tests {
         let available = d.pool.status();
         d.stop(true).await.unwrap();
         assert!(available.is_empty());
+    }
+    #[tokio::test]
+    async fn clearing_logs_keeps_only_later_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = Desktop::new(Store::open(dir.path().into()).unwrap(), true).unwrap();
+        let record = |id: &str| {
+            d.logs.record(
+                Summary {
+                    id: id.into(),
+                    at: chrono::Utc::now().timestamp_millis(),
+                    ..Default::default()
+                },
+                None,
+            )
+        };
+        record("before");
+        d.logs.clear().await.unwrap();
+        record("after");
+        d.logs.flush().await.unwrap();
+        let rows = d
+            .store
+            .lock()
+            .unwrap()
+            .metrics(&Default::default())
+            .unwrap()
+            .rows;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "after");
+    }
+    #[tokio::test]
+    async fn idle_log_writer_prunes_without_requests_or_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().into()).unwrap();
+        let d = Desktop::with_prune_interval(store, true, Duration::from_millis(50)).unwrap();
+        {
+            let store = d.store.lock().unwrap();
+            store
+                .record(&Summary {
+                    id: "old".into(),
+                    at: chrono::Utc::now().timestamp_millis(),
+                    upstream_error: Some("old".into()),
+                    ..Default::default()
+                })
+                .unwrap();
+            store.db.execute("UPDATE requests SET at=0", []).unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while d.store.lock().unwrap().upstream_error("old").is_ok() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    #[tokio::test]
+    async fn reporting_does_not_wait_for_a_locked_store_and_stop_flushes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().into()).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cfg = Config {
+            port,
+            ..Default::default()
+        };
+        store
+            .set("config", &serde_json::to_string(&cfg).unwrap())
+            .unwrap();
+        let d = Desktop::new(store, true).unwrap();
+        drop(listener);
+        d.start_with(true, None).await.unwrap();
+        let store = d.store.clone();
+        let (held, locked) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let holder = tokio::task::spawn_blocking(move || {
+            let _lock = store.lock().unwrap();
+            held.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        locked.await.unwrap();
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            bridge::client("")
+                .unwrap()
+                .post(format!("http://127.0.0.1:{port}/v1/responses"))
+                .json(&json!({"input":"test"}))
+                .send(),
+        )
+        .await;
+        release.send(()).unwrap();
+        holder.await.unwrap();
+        d.stop(true).await.unwrap();
+        assert_eq!(response.unwrap().unwrap().status(), 503);
+        assert_eq!(
+            d.store
+                .lock()
+                .unwrap()
+                .metrics(&Default::default())
+                .unwrap()
+                .rows
+                .len(),
+            1
+        );
+    }
+    #[tokio::test(start_paused = true)]
+    async fn graceful_stop_waits_for_active_requests_past_three_minutes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().into()).unwrap();
+        store.add(json!({"access_token":"active"}), None).unwrap();
+        let d = Desktop::new(store, true).unwrap();
+        let lease = d.pool.reserve(None, &[], 1).unwrap();
+        let cancel = CancellationToken::new();
+        let signal = cancel.clone();
+        d.service.lock().await.server = Some(Server {
+            stop: Default::default(),
+            cancel: cancel.clone(),
+            renewal: None,
+            task: tauri::async_runtime::spawn(async move {
+                signal.cancelled().await;
+                Ok(())
+            }),
+        });
+        let check = async {
+            tokio::time::sleep(Duration::from_secs(181)).await;
+            assert!(!cancel.is_cancelled());
+            drop(lease);
+        };
+        let (result, ()) = tokio::join!(d.stop(false), check);
+        result.unwrap();
     }
     #[tokio::test]
     async fn stalled_shutdown_without_leases_is_bounded() {

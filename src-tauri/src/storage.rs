@@ -77,12 +77,53 @@ $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($id
     }
     Ok(())
 }
+fn copy_permissions(source: &Path, target: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Security::*;
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    let source = wide(source);
+    let target = wide(target);
+    let mut size = 0;
+    let mut flags = DACL_SECURITY_INFORMATION;
+    // Both paths are NUL-terminated. The descriptor is DWORD-aligned and
+    // lives through all three calls that use it.
+    unsafe {
+        GetFileSecurityW(source.as_ptr(), flags, std::ptr::null_mut(), 0, &mut size);
+        if size == 0 {
+            return Err("permissions_error");
+        }
+        let mut buffer = vec![0u32; size.div_ceil(4) as usize];
+        let descriptor = buffer.as_mut_ptr().cast();
+        let mut control = 0;
+        let mut revision = 0;
+        if GetFileSecurityW(source.as_ptr(), flags, descriptor, size, &mut size) == 0
+            || GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) == 0
+        {
+            return Err("permissions_error");
+        }
+        if control & SE_DACL_PROTECTED != 0 {
+            flags |= PROTECTED_DACL_SECURITY_INFORMATION;
+        }
+        if SetFileSecurityW(target.as_ptr(), flags, descriptor) == 0 {
+            return Err("permissions_error");
+        }
+    }
+    Ok(())
+}
 pub fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     regular(path)?;
     let mut f = tempfile::NamedTempFile::new_in(path.parent().ok_or(IO)?).map_err(|_| IO)?;
+    let replacing = path.try_exists().map_err(|_| IO)?;
+    if replacing {
+        copy_permissions(path, f.path())?;
+    }
     f.write_all(bytes).map_err(|_| IO)?;
     f.as_file().sync_all().map_err(|_| IO)?;
-    f.persist(path).map_err(|_| IO)?;
+    if replacing {
+        f.persist(path).map_err(|_| IO)?;
+    } else {
+        f.persist_noclobber(path).map_err(|_| IO)?;
+    }
     Ok(())
 }
 const MAX_JSON_BYTES: usize = 2 * 1024 * 1024;
@@ -186,7 +227,7 @@ impl Store {
         if !(0..=2).contains(&version) {
             return Err(IO);
         }
-        db.execute_batch("PRAGMA foreign_keys = ON")
+        db.execute_batch("PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON")
             .map_err(|_| IO)?;
         if version == 0 {
             db.execute_batch(include_str!("../migrations/001_init.sql"))
@@ -266,19 +307,48 @@ impl Store {
             .map_err(|_| IO)?;
         self.set("key_required", "yes")
     }
+    #[cfg(test)]
     pub fn save_secrets(&self, s: &Secrets) -> Result<()> {
+        let config = serde_json::to_string(&self.config()?).map_err(|_| IO)?;
+        self.save_settings(s, &config, || Ok(()), || Ok(()))
+    }
+    pub fn save_settings(
+        &self,
+        s: &Secrets,
+        config: &str,
+        apply: impl FnOnce() -> Result<()>,
+        undo: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(s).map_err(|_| IO)?;
+        if bytes.len() > MAX_JSON_BYTES {
+            return Err("invalid_proxy");
+        }
+        let path = self.dir.join("secrets.json");
+        regular(&path)?;
+        let previous = match fs::read(&path) {
+            Ok(data) => Some(data),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return Err(IO),
+        };
         let tx = self.db.unchecked_transaction().map_err(|_| IO)?;
+        self.set("config", config)?;
         if s.key.is_empty() {
             tx.execute("DELETE FROM settings WHERE key='key_required'", [])
                 .map_err(|_| IO)?;
         } else {
             self.require_key()?;
         }
-        atomic(
-            &self.dir.join("secrets.json"),
-            &serde_json::to_vec_pretty(s).map_err(|_| IO)?,
-        )?;
-        tx.commit().map_err(|_| IO)
+        atomic(&path, &bytes)?;
+        if let Err(error) = apply().and_then(|_| tx.commit().map_err(|_| IO)) {
+            let restored = undo();
+            match previous {
+                Some(data) => atomic(&path, &data)?,
+                None => fs::remove_file(&path).map_err(|_| IO)?,
+            }
+            restored?;
+            return Err(error);
+        }
+        Ok(())
     }
     pub fn get(&self, key: &str) -> Result<Option<String>> {
         self.setting(key).map_err(|_| IO)
@@ -332,7 +402,9 @@ impl Store {
                     *count += 1;
                     duplicate = *count > 1;
                     if let Some(identity) = &auth.identity {
-                        *identities.entry(identity.clone()).or_insert(0usize) += 1;
+                        let count = identities.entry(identity.clone()).or_insert(0usize);
+                        *count += 1;
+                        duplicate |= *count > 1;
                     }
                 }
                 Ok(Account {
@@ -467,7 +539,10 @@ impl Store {
         write_grant(&path, next)
     }
     pub fn edit(&self, id: &str, label: &str, enabled: bool, weight: i32) -> Result<()> {
-        if label.trim().is_empty() || label.len() > 254 || !(1..=100).contains(&weight) {
+        if label.trim().is_empty()
+            || label.encode_utf16().count() > 254
+            || !(1..=100).contains(&weight)
+        {
             return Err("invalid_account");
         }
         if self

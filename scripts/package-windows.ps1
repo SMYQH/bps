@@ -30,33 +30,56 @@ if (!$SkipBuild) {
         pnpm tauri build
     }
 }
-$stage = New-Item -ItemType Directory -Force -Path "target/package-$([guid]::NewGuid())"
 $folder = if ($TestSigning) { 'target/signing-test' } else { 'release' }
-$dest = New-Item -ItemType Directory -Force -Path $folder
 $setup = "Smarter-GPT-x64-setup.exe"
-$file = Get-Item "target/release/bundle/nsis/Smarter GPT_$($version)_x64-setup.exe"
-Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $dest $setup)
-Copy-Item -LiteralPath 'target/release/smarter-gpt.exe' -Destination (Join-Path $stage 'Smarter GPT.exe')
-Set-Content -Path (Join-Path $stage 'portable.flag') -Value $version
-$files = @((Join-Path $stage 'Smarter GPT.exe'), (Join-Path $stage 'portable.flag'))
-if (Test-Path 'target/release/WebView2Loader.dll') {
-    $files += 'target/release/WebView2Loader.dll'
-}
-Compress-Archive -LiteralPath $files -DestinationPath (Join-Path $dest 'Smarter-GPT-x64-portable.zip') -Force
-if ($signed) {
-    $sig = Get-Item "$($file.FullName).sig"
-    Copy-Item -LiteralPath $sig.FullName -Destination (Join-Path $dest "$setup.sig")
-    @{
-        version = $version
-        pub_date = [DateTime]::UtcNow.ToString('o')
-        platforms = @{
-            'windows-x86_64' = @{
-                signature = (Get-Content -LiteralPath $sig.FullName -Raw).Trim()
-                url = "https://github.com/SMYQH/bps/releases/download/v$version/$setup"
+$portable = 'Smarter-GPT-x64-portable.zip'
+$artifacts = @($setup, $portable, "$setup.sig", 'latest.json')
+$target = (Resolve-Path -LiteralPath 'target').Path
+$stage = New-Item -ItemType Directory -Path (Join-Path $target "package-$([guid]::NewGuid())")
+try {
+    $dest = New-Item -ItemType Directory -Path (Join-Path $stage 'output')
+    $file = Get-Item "target/release/bundle/nsis/Smarter GPT_$($version)_x64-setup.exe"
+    Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $dest $setup)
+    Copy-Item -LiteralPath 'target/release/smarter-gpt.exe' -Destination (Join-Path $stage 'Smarter GPT.exe')
+    Set-Content -Path (Join-Path $stage 'portable.flag') -Value $version
+    $files = @((Join-Path $stage 'Smarter GPT.exe'), (Join-Path $stage 'portable.flag'))
+    if (Test-Path 'target/release/WebView2Loader.dll') {
+        $files += 'target/release/WebView2Loader.dll'
+    }
+    Compress-Archive -LiteralPath $files -DestinationPath (Join-Path $dest $portable) -Force
+    if ($signed) {
+        $sig = Get-Item "$($file.FullName).sig"
+        Copy-Item -LiteralPath $sig.FullName -Destination (Join-Path $dest "$setup.sig")
+        @{
+            version = $version
+            pub_date = [DateTime]::UtcNow.ToString('o')
+            platforms = @{
+                'windows-x86_64' = @{
+                    signature = (Get-Content -LiteralPath $sig.FullName -Raw).Trim()
+                    url = "https://github.com/SMYQH/bps/releases/download/v$version/$setup"
+                }
             }
+        } | ConvertTo-Json -Depth 6 | Set-Content -Path (Join-Path $dest 'latest.json') -Encoding utf8
+    }
+
+    # Build everything before replacing a previous release. Never remove unrelated files.
+    $out = New-Item -ItemType Directory -Force -Path $folder
+    if ($out.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Invalid package directory" }
+    $old = Get-ChildItem -LiteralPath $out.FullName -Force
+    foreach ($entry in $old) {
+        if ($entry.PSIsContainer -or $entry.Name -cnotin $artifacts -or
+            ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Unexpected package entry: $($entry.Name)"
         }
-    } | ConvertTo-Json -Depth 6 | Set-Content -Path (Join-Path $dest 'latest.json') -Encoding utf8
-} elseif ((Test-Path release/latest.json) -or (Test-Path "release/$setup.sig")) {
-    throw "Stale update metadata. Use a fresh release directory."
+    }
+    foreach ($entry in $old) { Remove-Item -LiteralPath $entry.FullName }
+    foreach ($entry in Get-ChildItem -LiteralPath $dest.FullName) {
+        Move-Item -LiteralPath $entry.FullName -Destination $out.FullName
+    }
+    Get-ChildItem -LiteralPath $out.FullName | Select-Object Name,Length
+} finally {
+    $path = (Resolve-Path -LiteralPath $stage.FullName).Path
+    if ((Split-Path -Parent $path) -ne $target -or $path -ne $stage.FullName -or
+        ($stage.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Invalid staging directory" }
+    Remove-Item -LiteralPath $path -Force -Recurse
 }
-Get-ChildItem $dest | Select-Object Name,Length

@@ -38,6 +38,8 @@ type Scenario = Partial<Status> & {
   empty?: boolean;
   update?: string;
   stress?: boolean;
+  delayListener?: boolean;
+  expiredDetail?: boolean;
 };
 export async function desktop(page: Page, options: Scenario = {}) {
   await page.addInitScript((options: Scenario) => {
@@ -132,6 +134,7 @@ export async function desktop(page: Page, options: Scenario = {}) {
       });
     };
     let finishLogin: ((v: null) => void) | undefined;
+    let cancelLogin: (() => void) | undefined;
     let finishTest: (() => void) | undefined;
     const calls: { name: string; args: Record<string, unknown> }[] = [];
     Object.assign(window, {
@@ -151,6 +154,10 @@ export async function desktop(page: Page, options: Scenario = {}) {
           calls.push({ name, args });
           switch (name) {
             case "plugin:event|listen":
+              if (options.delayListener && args.event === "delta")
+                await new Promise<void>((resolve) =>
+                  Object.assign(window, { releaseListener: resolve }),
+                );
               events.set(args.handler, args.event);
               return args.handler;
             case "plugin:event|unlisten":
@@ -160,6 +167,7 @@ export async function desktop(page: Page, options: Scenario = {}) {
             case "check_update":
               return update ?? null;
             case "success_detail":
+              if (options.expiredDetail) throw "detail_expired";
               return {
                 request: '{ "input": "hello", "stream": true }',
                 response: '{"status":"completed","output":["world"]}',
@@ -238,15 +246,16 @@ export async function desktop(page: Page, options: Scenario = {}) {
                   url: "https://example.invalid/authorize",
                   code: null,
                 });
-              return new Promise<null>((resolve) => {
+              return new Promise<null>((resolve, reject) => {
                 finishLogin = resolve;
+                cancelLogin = () => reject("cancelled");
               });
             case "submit_login_link":
               if (args.callback === "invalid") throw "invalid_callback";
               finishLogin?.(null);
               return;
             case "cancel_login":
-              finishLogin?.(null);
+              cancelLogin?.();
               return;
             case "export_account":
               return;

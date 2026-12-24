@@ -54,19 +54,11 @@ fn main() {
             return;
         }
     };
-    let auto = tauri_plugin_autostart::Builder::new()
-        .app_name(if portable {
-            "Smarter GPT Portable"
-        } else {
-            "Smarter GPT"
-        })
-        .build();
     let update = tauri_plugin_updater::Builder::new()
         .pubkey(option_env!("SMARTER_GPT_UPDATE_PUBKEY").unwrap_or(""))
         .build();
     tauri::Builder::default()
         .manage(state)
-        .plugin(auto)
         .plugin(update)
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {

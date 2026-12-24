@@ -7,6 +7,44 @@ use tokio_tungstenite::{accept_async, tungstenite::Message};
 use tokio_util::sync::CancellationToken;
 
 #[test]
+fn reject_unrepresentable_socks_authority() {
+    assert!(matches!(
+        client("socks5h://代理.example:1080"),
+        Err("invalid_proxy")
+    ));
+    assert!(client("socks5://[::1]:1080").is_ok());
+}
+
+#[test]
+fn reject_unpaired_and_mismatched_tool_history() {
+    let call = json!({"type":"function_call","call_id":"c","name":"read","arguments":"{}"});
+    let result = json!({"type":"custom_tool_call_output","call_id":"c","output":"text"});
+    for input in [json!([call]), json!([call, result])] {
+        assert!(prepare(&json!({"input":input}), "m", "medium").is_err());
+    }
+}
+
+#[test]
+fn reject_invalid_strict_schema_before_dispatch() {
+    let tool = json!({"type":"function","name":"read","strict":true,"parameters":{"type":"bogus"}});
+    assert!(matches!(
+        prepare(&json!({"input":"go","tools":[tool]}), "m", "medium"),
+        Err("invalid_schema")
+    ));
+}
+
+#[test]
+fn invalid_completion_envelopes_return_errors() {
+    for response in [json!("oops"), json!(true), json!([])] {
+        let mut prepared = prepare(&json!({"input":"go"}), "m", "medium").unwrap();
+        assert_eq!(
+            prepared.translate(json!({"type":"response.completed","response":response})),
+            Err("invalid_output")
+        );
+    }
+}
+
+#[test]
 fn strict_functions_validate_both_schema_aliases() {
     for alias in ["inputSchema", "input_schema"] {
         let request = json!({"input":"go","tools":[{"type":"function","name":"read","strict":true,
@@ -491,7 +529,20 @@ fn commentary_does_not_corrupt_a_structured_final_answer() {
         {"type":"message","id":"a","phase":"commentary","content":[part("Checking.")]},
         {"type":"message","id":"b","phase":"final_answer","content":[part(r#"{"x":1}"#)]}
     ]}});
-    assert!(structured().translate(event.clone()).is_ok());
+    let events = structured().translate(event.clone()).unwrap();
+    let text: String = events
+        .iter()
+        .filter(|e| e["type"] == "response.output_text.delta")
+        .map(|e| e["delta"].as_str().unwrap())
+        .collect();
+    assert_eq!(text, r#"{"x":1}"#);
+    assert_eq!(
+        events.last().unwrap()["response"]["output"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     event["response"]["output"][1]["content"] = json!([part("{}")]);
     assert_eq!(structured().translate(event.clone()), Err("invalid_output"));
     event["response"]["output"].as_array_mut().unwrap().pop();

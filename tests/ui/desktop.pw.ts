@@ -266,6 +266,9 @@ for (const method of ["Device code", "Isolated browser"]) {
     await button(page, "Cancel").click();
     await expect(button(page, method)).toBeEnabled();
     expect(await calls(page, "cancel_login")).toHaveLength(1);
+    await expect(page.getByText("Account added", { exact: true })).toHaveCount(
+      0,
+    );
   });
 }
 test("copied credentials are excluded from available accounts", async ({
@@ -297,7 +300,7 @@ test("copied credentials are excluded from available accounts", async ({
   });
   await expect(page.getByText("1 / 2 available")).toBeVisible();
   await openPage(page, "Accounts");
-  await expect(page.getByText("Duplicate token")).toBeVisible();
+  await expect(page.getByText("Duplicate credentials")).toBeVisible();
   await expect(page.getByText(/Auto-renewal/)).toHaveCount(1);
 });
 test("accounts distinguish automatic and manual renewal", async ({ page }) => {
@@ -305,6 +308,24 @@ test("accounts distinguish automatic and manual renewal", async ({ page }) => {
   await openPage(page, "账号");
   await expect(page.getByText(/· 自动续期/)).toBeVisible();
   await expect(page.getByText(/· 手动续期/)).toBeVisible();
+});
+test("disabling an account ignores incomplete drafts", async ({ page }) => {
+  await desktop(page);
+  await openPage(page, "Accounts");
+  await page.getByLabel("Name", { exact: true }).first().fill("draft");
+  await page.getByLabel("Weight").first().fill("");
+  await page.getByLabel("Enabled").first().uncheck();
+  expect(await calls(page, "edit_account")).toEqual([
+    { id: "abc123", label: "Research", weight: 3, enabled: false },
+  ]);
+});
+test("expired success details still show retry errors", async ({ page }) => {
+  await desktop(page, { expiredDetail: true });
+  await openPage(page, "Request logs");
+  await button(page, "ok · Details").nth(1).click();
+  await expect(
+    page.getByRole("dialog", { name: "Original upstream error" }),
+  ).toContainText("retry");
 });
 test("account weight editing preserves other fields", async ({ page }) => {
   await desktop(page);
@@ -387,6 +408,34 @@ test("usage totals include every page and unknown counts", async ({ page }) => {
     "21",
     "$0.003981*",
   ]);
+});
+test("early cancellation prevents dispatch", async ({ page }) => {
+  await desktop(page, { running: true, delayListener: true });
+  await openPage(page, "API test");
+  page.on("dialog", (d) => d.accept());
+  await page.getByLabel("Prompt").fill("hold");
+  await button(page, "Send request").click();
+  await page.waitForFunction(() => "releaseListener" in window);
+  await button(page, "Cancel").click();
+  await page.evaluate(() =>
+    (window as unknown as { releaseListener: () => void }).releaseListener(),
+  );
+  await expect(button(page, "Send request")).toBeVisible();
+  expect(await calls(page, "playground")).toHaveLength(0);
+  expect(await calls(page, "cancel_test")).toHaveLength(0);
+  await expect(page.getByLabel("Prompt")).toHaveValue("hold");
+});
+test("raw exchange eviction preserves chat context", async ({ page }) => {
+  await desktop(page, { running: true });
+  await openPage(page, "API test");
+  page.on("dialog", (d) => d.accept());
+  for (let i = 0; i < 22; i++) {
+    await page.getByLabel("Prompt").fill("prompt " + i);
+    await button(page, "Send request").click();
+    await expect(button(page, "Send request")).toBeVisible();
+  }
+  expect((await calls(page, "playground")).at(-1)?.history).toHaveLength(21);
+  await expect(button(page, "Raw request")).toHaveCount(20);
 });
 test("removing the selected model resets the test target", async ({ page }) => {
   await desktop(page);
@@ -679,6 +728,8 @@ test("model order and account restrictions survive save", async ({ page }) => {
   await openPage(page, "Models");
   await expect(page.getByLabel("Default model")).toHaveValue("gpt-6-luna");
   await expect(page.getByLabel("Research").first()).toBeChecked();
+  await openPage(page, "API test");
+  await expect(page.getByLabel("Test model")).toHaveValue("gpt-6-luna");
 });
 test("API test requires a nonempty prompt and explicit confirmation", async ({
   page,

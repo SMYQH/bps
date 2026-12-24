@@ -1,3 +1,4 @@
+param([switch]$TestSigning)
 $ErrorActionPreference = "Stop"
 function Test-ApplicationManifest([IO.Stream]$Stream) {
     $Stream.Position = 0
@@ -36,7 +37,7 @@ function Test-ApplicationManifest([IO.Stream]$Stream) {
     } finally { $pe.Dispose() }
 }
 
-$root = Join-Path $PSScriptRoot "../release"
+$root = Join-Path $PSScriptRoot $(if ($TestSigning) { "../target/signing-test" } else { "../release" })
 $zip = Join-Path $root "Smarter-GPT-x64-portable.zip"
 $installer = Join-Path $root "Smarter-GPT-x64-setup.exe"
 if (!(Test-Path $zip) -or !(Test-Path $installer)) { throw "Missing Windows artifacts" }
@@ -60,4 +61,18 @@ $files = Get-ChildItem $root -Force
 foreach ($file in $files) {
     if ($file.Name -cnotin @("Smarter-GPT-x64-portable.zip","Smarter-GPT-x64-setup.exe","Smarter-GPT-x64-setup.exe.sig","latest.json")) { throw "Unexpected release file" }
 }
-Write-Output 'Portable AMD64, application manifest and artifact allowlist passed.'
+$manifest = Join-Path $root 'latest.json'
+$signature = "$installer.sig"
+if (($TestSigning -and !(Test-Path -LiteralPath $manifest)) -or
+    (Test-Path -LiteralPath $manifest) -ne (Test-Path -LiteralPath $signature)) {
+    throw 'Incomplete updater artifacts'
+}
+if (Test-Path -LiteralPath $manifest) {
+    $feed = Get-Content -Raw -LiteralPath $manifest | ConvertFrom-Json
+    $platform = $feed.platforms.'windows-x86_64'
+    if (!$platform.signature -or $platform.signature -cne (Get-Content -LiteralPath $signature -Raw).Trim() -or
+        $platform.url -cne "https://github.com/SMYQH/bps/releases/download/v$($feed.version)/Smarter-GPT-x64-setup.exe") {
+        throw 'Invalid Windows updater metadata'
+    }
+}
+Write-Output 'Portable AMD64, application manifest, updater metadata and artifact allowlist passed.'

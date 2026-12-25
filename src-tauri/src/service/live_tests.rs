@@ -49,7 +49,7 @@ async fn roundtrip(source: &str) {
             eprintln!("Skipping local OAuth test without oauth.json");
             return;
         }
-        storage::read_json(&path).unwrap()
+        storage::recover_fixture(&path).unwrap()
     };
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(dir.path().into()).unwrap();
@@ -80,7 +80,8 @@ async fn roundtrip(source: &str) {
         let client = bridge::client("").unwrap();
         refresh::renew(&desktop.store, &desktop.pool, &id, async |grant| {
             let next = bridge::auth::refresh(&client, grant).await?;
-            storage::write_grant(&path, &next)?;
+            storage::stage_fixture(&path, grant, &next)?;
+            storage::recover_fixture(&path)?;
             eprintln!("Saved renewed OAuth credentials");
             Ok(next)
         })
@@ -138,4 +139,30 @@ async fn roundtrip(source: &str) {
         }),
         "Missing assistant text"
     );
+}
+
+#[test]
+fn locked_fixture_retains_rotation_and_preserves_external_edits() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("oauth.json");
+    let old = json!({"access_token":"test","refresh_token":"old"});
+    let next = json!({"access_token":"next","refresh_token":"fresh"});
+    storage::write_grant(&path, &old).unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(3)
+        .open(&path)
+        .unwrap();
+    storage::stage_fixture(&path, &old, &next).unwrap();
+    assert!(storage::recover_fixture(&path).is_err());
+    drop(lock);
+    assert_eq!(storage::recover_fixture(&path).unwrap(), next);
+    assert_eq!(storage::read_json(&path).unwrap(), next);
+    assert!(!path.with_extension("json.renewing").exists());
+    storage::stage_fixture(&path, &next, &old).unwrap();
+    let external = json!({"access_token":"replacement"});
+    storage::write_grant(&path, &external).unwrap();
+    assert_eq!(storage::recover_fixture(&path), Err("stale"));
+    assert_eq!(storage::read_json(&path).unwrap(), external);
 }

@@ -46,6 +46,9 @@ task.key
 data/
 accounts/
 secrets.json
+secrets.rollback
+*.deleting
+*.renewing
 *.db-journal
 *.pfx
 *.sig

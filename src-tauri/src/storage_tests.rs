@@ -21,20 +21,34 @@ fn failed_config_commit_restores_startup_and_secrets() {
         key: "changed".into(),
         ..Default::default()
     };
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut lock = None;
     let result = s.save_settings(
         &next,
         "{}",
-        || {
+        |_| {
             enabled.set(true);
+            lock = Some(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(3)
+                    .open(dir.path().join("secrets.json"))
+                    .unwrap(),
+            );
             Ok(())
         },
-        || {
+        |_, committed| {
+            assert!(!committed);
             enabled.set(false);
             Ok(())
         },
     );
     assert!(result.is_err());
     assert!(!enabled.get());
+    assert!(s.settings_recovery_pending());
+    drop(lock);
+    assert!(s.secrets().unwrap().key.is_empty());
+    assert!(!s.settings_recovery_pending());
     assert_eq!(
         std::fs::read(dir.path().join("secrets.json")).unwrap(),
         before
@@ -51,7 +65,7 @@ fn failed_startup_change_preserves_missing_secrets_file() {
         key: "changed".into(),
         ..Default::default()
     };
-    let result = s.save_settings(&next, "{}", || Err("autostart"), || Ok(()));
+    let result = s.save_settings(&next, "{}", |_| Err("autostart"), |_, _| Ok(()));
     assert_eq!(result, Err("autostart"));
     assert!(!dir.path().join("secrets.json").exists());
     assert!(s.get("config").unwrap().is_none());
@@ -427,4 +441,248 @@ fn broken_database_never_replaced() {
     std::fs::write(&path, b"bad data").unwrap();
     assert!(Store::open(dir.path().into()).is_err());
     assert_eq!(std::fs::read(path).unwrap(), b"bad data");
+}
+
+#[test]
+fn account_deletion_recovers_on_failed_commit_and_interruption() {
+    let dir = tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    let grant = json!({"access_token":"original"});
+    let id = store.add(grant.clone(), None).unwrap();
+    let file = store.file(&id).unwrap();
+    let pending = file.with_extension("deleting");
+    let rotating = file.with_extension("renewing");
+    std::fs::write(&rotating, b"pending renewal").unwrap();
+    store
+        .db
+        .execute_batch(
+            "CREATE TABLE guard(id INTEGER PRIMARY KEY);
+        CREATE TABLE deferred(id INTEGER REFERENCES guard(id) DEFERRABLE INITIALLY DEFERRED);
+        CREATE TRIGGER fail_delete AFTER DELETE ON accounts
+        BEGIN INSERT INTO deferred VALUES(1); END;",
+        )
+        .unwrap();
+    assert_eq!(store.remove(&id), Err(IO));
+    assert!(rotating.exists());
+    assert_eq!(read_json(&file).unwrap(), grant);
+    std::fs::rename(&file, &pending).unwrap();
+    drop(store);
+    let store = Store::open(dir.path().into()).unwrap();
+    assert_eq!(read_json(&file).unwrap(), grant);
+    assert!(!pending.exists());
+    store
+        .db
+        .execute_batch("DROP TRIGGER fail_delete; DELETE FROM accounts")
+        .unwrap();
+    std::fs::rename(&file, &pending).unwrap();
+    drop(store);
+    let store = Store::open(dir.path().into()).unwrap();
+    assert!(store.accounts().unwrap().is_empty());
+    assert!(!pending.exists());
+    assert!(!rotating.exists());
+}
+
+#[test]
+fn interrupted_key_removal_restores_required_key() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path().into()).unwrap();
+    store
+        .save_secrets(&Secrets {
+            key: "required".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = store.save_settings(
+            &Secrets::default(),
+            "{}",
+            |_| panic!("interrupted"),
+            |_, _| Ok(()),
+        );
+    }));
+    assert!(interrupted.is_err());
+    drop(store);
+    let store = Store::open(dir.path().into()).unwrap();
+    assert_eq!(store.secrets().unwrap().key, "required");
+    store.save_secrets(&Secrets::default()).unwrap();
+    drop(store);
+    let store = Store::open(dir.path().into()).unwrap();
+    assert!(store.secrets().unwrap().key.is_empty());
+    assert!(!dir.path().join("secrets.rollback").exists());
+}
+
+#[test]
+fn restored_duplicate_prefers_enabled_unexpired_route() {
+    let dir = tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    let first = store
+        .add(json!({"access_token":"first","account_id":"same"}), None)
+        .unwrap();
+    let second = store.add(json!({"access_token":"other"}), None).unwrap();
+    write_grant(
+        &store.file(&second).unwrap(),
+        &json!({"access_token":"other","account_id":"same"}),
+    )
+    .unwrap();
+    let d = super::Desktop::new(store, true).unwrap();
+    let active = d.pool.reserve(None, &[], 1).unwrap();
+    d.store
+        .lock()
+        .unwrap()
+        .edit(&first, "first", false, 1)
+        .unwrap();
+    d.reload().unwrap();
+    assert_eq!(d.pool.reserve(None, &[], 1).err(), Some(429));
+    drop(active);
+    assert_eq!(d.pool.reserve(None, &[], 1).unwrap().id, second);
+    {
+        let store = d.store.lock().unwrap();
+        store.edit(&first, "first", true, 1).unwrap();
+        write_grant(
+            &store.file(&first).unwrap(),
+            &json!({"access_token":"first","account_id":"same","expires_at":1}),
+        )
+        .unwrap();
+    }
+    d.reload().unwrap();
+    assert_eq!(d.pool.reserve(None, &[], 1).unwrap().id, second);
+}
+
+#[test]
+fn interrupted_settings_restore_key_proxy_and_config_together() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path().into()).unwrap();
+    let previous = Secrets {
+        key: "original".into(),
+        proxy: "old".into(),
+    };
+    store.save_secrets(&previous).unwrap();
+    let config = store.get("config").unwrap();
+    let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = store.save_settings(
+            &Secrets {
+                key: "new".into(),
+                proxy: "changed".into(),
+            },
+            "{}",
+            |_| panic!("interrupted"),
+            |_, _| Ok(()),
+        );
+    }));
+    assert!(interrupted.is_err());
+    drop(store);
+    let store = Store::open(dir.path().into()).unwrap();
+    let restored = store.secrets().unwrap();
+    assert_eq!(
+        (restored.key, restored.proxy),
+        (previous.key, previous.proxy)
+    );
+    assert_eq!(store.get("config").unwrap(), config);
+}
+
+#[test]
+fn editing_account_details_cannot_reenable_a_disabled_account() {
+    let dir = tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    let id = store.add(json!({"access_token":"one"}), None).unwrap();
+    store.patch_account(&id, None, Some(false), None).unwrap();
+    store
+        .patch_account(&id, Some("renamed"), None, Some(8))
+        .unwrap();
+    let row = store.accounts().unwrap().remove(0);
+    assert_eq!(
+        (row.label.as_str(), row.weight, row.enabled),
+        ("renamed", 8, false)
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn locked_settings_recover_before_read_and_keep_committed_success() {
+    use std::os::windows::fs::OpenOptionsExt;
+    for committed in [true, false] {
+        let dir = tempdir().unwrap();
+        let store = Store::open(dir.path().into()).unwrap();
+        let secrets = |key: &str| Secrets {
+            key: key.into(),
+            ..Default::default()
+        };
+        store.save_secrets(&secrets("original")).unwrap();
+        let mut lock = None;
+        let result = store.save_settings(
+            &secrets("changed"),
+            "{}",
+            |_| {
+                let file = if committed {
+                    "secrets.rollback"
+                } else {
+                    "secrets.json"
+                };
+                lock = Some(
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(if committed { 0 } else { 3 })
+                        .open(dir.path().join(file))
+                        .unwrap(),
+                );
+                if committed {
+                    Ok(())
+                } else {
+                    Err("autostart")
+                }
+            },
+            |_, _| Ok(()),
+        );
+        assert_eq!(result.is_ok(), committed, "{result:?}");
+        if committed {
+            assert_eq!(store.secrets().unwrap().key, "changed");
+            drop(store);
+            let reopened = Store::open(dir.path().into()).unwrap();
+            assert_eq!(reopened.secrets().unwrap().key, "changed");
+            assert!(reopened.settings_recovery_pending());
+            assert!(reopened.save_secrets(&secrets("third")).is_err());
+            drop(lock);
+            assert_eq!(reopened.secrets().unwrap().key, "changed");
+            assert!(!reopened.settings_recovery_pending());
+            continue;
+        } else {
+            assert!(store.secrets().is_err());
+        }
+        drop(lock);
+        assert_eq!(
+            store.secrets().unwrap().key,
+            if committed { "changed" } else { "original" }
+        );
+        assert!(!dir.path().join("secrets.rollback").exists());
+    }
+}
+
+#[test]
+fn shared_refresh_capacity_survives_route_switch() {
+    let dir = tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    let first = store
+        .add(
+            json!({"access_token":"first","refresh_token":"shared"}),
+            None,
+        )
+        .unwrap();
+    let second = store.add(json!({"access_token":"second"}), None).unwrap();
+    write_grant(
+        &store.file(&second).unwrap(),
+        &json!({"access_token":"second","refresh_token":"shared"}),
+    )
+    .unwrap();
+    let d = super::Desktop::new(store, true).unwrap();
+    let lease = d.pool.reserve(None, &[], 1).unwrap();
+    assert_eq!(d.pool.reserve(None, &[], 1).err(), Some(429));
+    d.store
+        .lock()
+        .unwrap()
+        .edit(&first, "first", false, 1)
+        .unwrap();
+    d.reload().unwrap();
+    assert_eq!(d.pool.reserve(None, &[], 1).err(), Some(429));
+    drop(lease);
+    assert_eq!(d.pool.reserve(None, &[], 1).unwrap().id, second);
 }

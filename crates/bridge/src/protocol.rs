@@ -62,6 +62,14 @@ pub struct Prepared {
     tools: Catalog,
     structured: Option<StructuredOutput>,
     pending: HashSet<String>,
+    saw_tool: bool,
+    tool_indices: std::collections::BTreeSet<u64>,
+    call_sources: BTreeMap<String, u64>,
+    item_sources: BTreeMap<u64, (String, String)>,
+    next_output: u64,
+    deferred: BTreeMap<u64, Vec<V>>,
+    plain: BTreeMap<u64, PartialMessage>,
+    deferred_bytes: usize,
     parallel_tool_calls: bool,
 }
 fn field<'a>(item: &'a V, key: &str) -> &'a str {
@@ -412,10 +420,42 @@ pub fn prepare(src: &V, model: &str, default_effort: &str) -> Result<Prepared> {
         tools,
         structured,
         pending: HashSet::new(),
+        saw_tool: false,
+        tool_indices: Default::default(),
+        call_sources: Default::default(),
+        item_sources: Default::default(),
+        next_output: 0,
+        deferred: BTreeMap::new(),
+        plain: BTreeMap::new(),
+        deferred_bytes: 0,
         parallel_tool_calls: src["parallel_tool_calls"] != false,
     })
 }
 
+fn valid_message(item: &V, incomplete: bool) -> bool {
+    item["type"] == "message"
+        && item.get("role").is_none_or(|role| role == "assistant")
+        && item.get("status").is_none_or(|status| {
+            status == "completed"
+                || (incomplete && matches!(status.as_str(), Some("incomplete" | "in_progress")))
+        })
+        && item["content"].as_array().is_some_and(|parts| {
+            parts.iter().all(|part| match field(part, "type") {
+                "output_text" => part["text"].is_string(),
+                "refusal" => part["refusal"].is_string(),
+                _ => false,
+            })
+        })
+}
+fn validate_output_item(item: &V, partial: bool) -> Result<()> {
+    match field(item, "type") {
+        "message" if !valid_message(item, partial) => Err("invalid_output/message"),
+        "message" | "reasoning" | "compaction" | "compaction_trigger" | "function_call"
+        | "custom_tool_call" => Ok(()),
+        name if name.ends_with("_call") => Err("invalid_output/unsupported_call"),
+        _ => Err("invalid_output/item_type"),
+    }
+}
 fn tool(v: &V) -> bool {
     matches!(field(v, "type"), "function_call" | "custom_tool_call")
 }
@@ -491,7 +531,7 @@ impl Prepared {
         {
             native_plan(&self.tools, &v["arguments"])?
         } else if relay {
-            let transport = object(&v["arguments"])?;
+            let transport = object(&v["arguments"]).map_err(|_| BAD)?;
             if let Some(name) = field(&transport, "summary").strip_prefix("codex2api.custom/") {
                 (name.to_owned(), transport["code"].clone(), true)
             } else {
@@ -542,7 +582,7 @@ impl Prepared {
         if custom {
             item["input"] = json!(args.as_str().ok_or(BAD)?)
         } else {
-            let args = object(&args)?;
+            let args = object(&args).map_err(|_| BAD)?;
             if tool
                 .validator
                 .as_ref()
@@ -574,6 +614,71 @@ impl Prepared {
     pub fn translate(&mut self, e: V) -> Result<Vec<V>> {
         self.translate_detailed(e).map_err(Self::client_error)
     }
+    // A failed turn has no final snapshot. Only plain text deltas can be published safely.
+    pub(crate) fn partial_text(&mut self) -> Vec<V> {
+        let mut result = Vec::new();
+        if self.structured.is_some() {
+            return result;
+        }
+        let mut next = self.next_output;
+        for (source, events) in std::mem::take(&mut self.deferred) {
+            let index = source.min(next);
+            let mut streamed = BTreeMap::<u64, String>::new();
+            let mut completed = PartialMessage::default();
+            let start = result.len();
+            for event in events {
+                let done = event["type"] == "response.output_item.done"
+                    && valid_message(&event["item"], true);
+                if done || completed_part(&event).is_some() {
+                    completed.record(&event, done);
+                    continue;
+                }
+                if !matches!(
+                    field(&event, "type"),
+                    "response.output_text.delta" | "response.refusal.delta"
+                ) || !event["delta"].is_string()
+                {
+                    continue;
+                }
+                let mut text =
+                    json!({"type":event["type"], "output_index":index,"delta":event["delta"]});
+                if let Some(id) = event["item_id"].as_str() {
+                    text["item_id"] = json!(id);
+                }
+                if let Some(part) = event["content_index"].as_u64() {
+                    text["content_index"] = json!(part);
+                }
+                streamed
+                    .entry(event["content_index"].as_u64().unwrap_or(0))
+                    .or_default()
+                    .push_str(event["delta"].as_str().unwrap());
+                result.push(text);
+            }
+            // Some upstreams complete an entire message without sending text deltas.
+            for (i, (refusal, value)) in completed.parts {
+                let kind = if refusal {
+                    "response.refusal.delta"
+                } else {
+                    "response.output_text.delta"
+                };
+                let prefix = streamed.get(&i).map_or("", String::as_str);
+                let Some(suffix) = value.strip_prefix(prefix).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let mut text =
+                    json!({"type":kind,"delta":suffix,"output_index":index,"content_index":i});
+                if !completed.id.is_empty() {
+                    text["item_id"] = json!(completed.id);
+                }
+                result.push(text);
+            }
+            if result.len() > start {
+                next = next.max(index.saturating_add(1));
+            }
+        }
+        result
+    }
+
     pub(crate) fn translate_detailed(&mut self, mut e: V) -> Result<Vec<V>> {
         let kind = field(&e, "type").to_owned();
         if Self::control(&e) {
@@ -592,11 +697,49 @@ impl Prepared {
         e.as_object_mut()
             .ok_or(BAD)?
             .remove("basispoints_replay_cursor");
+        let terminal = matches!(kind.as_str(), "response.completed" | "response.incomplete");
+        if tool(&e["item"])
+            || e["response"]["output"].as_array().is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| field(item, "type").ends_with("_call"))
+            })
+            || kind.starts_with("response.function_call")
+            || kind.starts_with("response.custom_tool")
+        {
+            self.saw_tool = true;
+            if let Some(index) = e["output_index"].as_u64() {
+                self.tool_indices.insert(index);
+                if let Some(id) = e["item"]["call_id"].as_str() {
+                    self.call_sources.insert(id.to_owned(), index);
+                }
+            }
+            if !terminal {
+                if let Some(output) = e["response"]["output"].as_array() {
+                    for (i, call) in output.iter().enumerate().filter(|(_, v)| tool(v)) {
+                        self.tool_indices.insert(i as u64);
+                        if let Some(id) = call["call_id"].as_str() {
+                            self.call_sources.entry(id.to_owned()).or_insert(i as u64);
+                        }
+                    }
+                }
+            }
+        }
         if kind.starts_with("response.function_call") || kind.starts_with("response.custom_tool") {
             return Ok(vec![]);
         }
-        if field(&e["item"], "type").ends_with("_call") && !tool(&e["item"]) {
-            return Err("invalid_output/unsupported_call");
+        if e.get("item").is_some()
+            || matches!(
+                kind.as_str(),
+                "response.output_item.added" | "response.output_item.done"
+            )
+        {
+            validate_output_item(&e["item"], true)?;
+        }
+        if let Some(items) = e["response"]["output"].as_array() {
+            for item in items {
+                validate_output_item(item, kind != "response.completed")?;
+            }
         }
         if tool(&e["item"]) {
             if kind == "response.output_item.done" {
@@ -604,13 +747,83 @@ impl Prepared {
             }
             return Ok(vec![]);
         }
-        if self.structured.is_some()
+        if terminal {
+            let response = &e["response"];
+            if !response["error"].is_null()
+                || !e["error"].is_null()
+                || response
+                    .get("status")
+                    .is_some_and(|s| s != &kind["response.".len()..])
+            {
+                return Err("invalid_output/status");
+            }
+            if !response["output"].is_array() {
+                return Err("invalid_output/output_array");
+            }
+        }
+        // Structured filtering can renumber every item. Emit indexed events from the final snapshot.
+        if !terminal
+            && self.structured.is_some()
             && (e["item"]["type"] == "message"
                 || kind.starts_with("response.output_text")
                 || kind.starts_with("response.refusal")
                 || kind.starts_with("response.content_part"))
         {
             return Ok(vec![]);
+        }
+        // Reasoning can shift when either plain tools or structured commentary disappear.
+        let item_type = field(&e["item"], "type");
+        if let Some(index) = e["output_index"].as_u64().filter(|_| !terminal) {
+            let source = match item_type {
+                "reasoning" | "compaction" | "compaction_trigger" => {
+                    Some((item_type, field(&e["item"], "id")))
+                }
+                "" if kind.starts_with("response.reasoning_") => {
+                    Some(("reasoning", field(&e, "item_id")))
+                }
+                _ => None,
+            };
+            if let Some((name, id)) = source {
+                if !id.is_empty() || !self.item_sources.contains_key(&index) {
+                    self.item_sources
+                        .insert(index, (name.to_owned(), id.to_owned()));
+                }
+            }
+        }
+        // Keep public text for incomplete JSON replies without delaying live SSE deltas.
+        if !terminal && self.structured.is_none() {
+            let index = e["output_index"].as_u64().unwrap_or(0);
+            let done = kind == "response.output_item.done" && e["item"]["type"] == "message";
+            if done
+                || completed_part(&e).is_some()
+                || (kind == "response.output_item.added" && item_type == "message")
+                || matches!(
+                    kind.as_str(),
+                    "response.output_text.delta" | "response.refusal.delta"
+                )
+            {
+                if !self.saw_tool || !e["output_index"].is_u64() {
+                    self.deferred_bytes += e.to_string().len();
+                    if self.deferred_bytes > 16 << 20 {
+                        return Err("invalid_output/event_buffer");
+                    }
+                }
+                self.plain.entry(index).or_default().record(&e, done);
+            }
+        }
+        // Incomplete snapshots also omit tools, shifting later ordinary message indices.
+        if !terminal && (self.saw_tool || self.structured.is_some()) {
+            if let Some(index) = e["output_index"].as_u64() {
+                self.deferred_bytes += e.to_string().len();
+                if self.deferred_bytes > 16 << 20 {
+                    return Err("invalid_output/event_buffer");
+                }
+                self.deferred.entry(index).or_default().push(e);
+                return Ok(vec![]);
+            }
+        }
+        if let Some(index) = e["output_index"].as_u64() {
+            self.next_output = self.next_output.max(index.saturating_add(1));
         }
         if let (Some(structured), Some(response)) = (&self.structured, e.get_mut("response")) {
             if !response.is_object()
@@ -621,26 +834,40 @@ impl Prepared {
             response["text"]["format"] = structured.format.clone();
         }
         let mut result = vec![];
+        let replay =
+            |deferred: &mut BTreeMap<u64, Vec<V>>, old: usize, new: usize, result: &mut Vec<V>| {
+                if let Some(events) = deferred.remove(&(old as u64)) {
+                    for mut event in events {
+                        event["output_index"] = json!(new);
+                        result.push(event);
+                    }
+                }
+            };
         if kind != "response.completed" {
             // Keep partial text and the reason without exposing unfinished tool calls.
             if let Some(output) = e.get_mut("response").and_then(|r| r.get_mut("output")) {
                 if !output.is_null() {
-                    output
-                        .as_array_mut()
-                        .ok_or("invalid_output/output_array")?
-                        .retain(|item| {
-                            !field(item, "type").ends_with("_call")
-                                && !(self.structured.is_some() && item["type"] == "message")
-                        });
+                    let items = output.as_array_mut().ok_or("invalid_output/output_array")?;
+                    let mut positions = BTreeMap::new();
+                    let mut source = 0u64;
+                    items.retain(|item| {
+                        let keep = !field(item, "type").ends_with("_call")
+                            && !(self.structured.is_some() && item["type"] == "message");
+                        if keep && terminal {
+                            positions.insert(source, positions.len());
+                        }
+                        source += 1;
+                        keep
+                    });
+                    if terminal {
+                        self.reconcile_messages(items, &positions, false);
+                        for (i, _) in items.iter().enumerate() {
+                            replay(&mut self.deferred, i, i, &mut result);
+                        }
+                    }
                 }
             }
         } else {
-            if e["response"]
-                .get("status")
-                .is_some_and(|s| s != "completed")
-            {
-                return Err("invalid_output/status");
-            }
             let mut emitted = HashSet::new();
             let output = e
                 .get_mut("response")
@@ -651,6 +878,7 @@ impl Prepared {
             {
                 return Err("invalid_output/parallel_calls");
             }
+            let mut indices = Vec::new();
             if let Some(structured) = &self.structured {
                 // Preserve progress on tool-only turns. When returning an answer,
                 // emit only the message parts covered by its schema.
@@ -660,12 +888,21 @@ impl Prepared {
                         .iter()
                         .any(|v| v["type"] == "message" && v["phase"] == "final_answer")
                 {
-                    output.retain(|v| v["type"] != "message" || final_message(v, tool_turn));
+                    let mut source = 0;
+                    output.retain(|v| {
+                        let keep = v["type"] != "message" || final_message(v, tool_turn);
+                        if keep {
+                            indices.push(source);
+                        }
+                        source += 1;
+                        keep
+                    });
                 }
                 validate_answer(&structured.validator, output)
                     .map_err(|_| "invalid_output/structured_answer")?;
             }
-            for (i, item) in output.iter_mut().enumerate() {
+            // Keep buffered text available to the failure path until every tool is validated.
+            for item in output.iter_mut() {
                 if tool(item) {
                     *item = self.convert(item).map_err(|e| {
                         if e == BAD {
@@ -679,6 +916,20 @@ impl Prepared {
                     if !emitted.insert(id) {
                         return Err("invalid_output/duplicate_call");
                     }
+                } else if field(item, "type").ends_with("_call") {
+                    return Err("invalid_output/unsupported_call");
+                }
+            }
+            if !self.pending.is_empty() {
+                return Err("invalid_output/missing_call");
+            }
+            let positions = (0..output.len())
+                .map(|i| (indices.get(i).copied().unwrap_or(i) as u64, i))
+                .collect();
+            self.reconcile_messages(output, &positions, true);
+            for (i, item) in output.iter().enumerate() {
+                replay(&mut self.deferred, i, i, &mut result);
+                if tool(item) {
                     let (field, prefix) = if item["type"] == "custom_tool_call" {
                         ("input", "response.custom_tool_call_input")
                     } else {
@@ -695,17 +946,497 @@ impl Prepared {
                     if self.structured.is_some() {
                         emit_message(&mut result, i, item).map_err(|_| "invalid_output/message")?;
                     }
-                } else if field(item, "type").ends_with("_call") {
-                    return Err("invalid_output/unsupported_call");
                 }
             }
-            if !self.pending.is_empty() {
-                return Err("invalid_output/missing_call");
-            }
+        }
+        if terminal {
+            self.item_sources.clear();
+            self.plain.clear();
+            self.deferred.clear();
+            self.deferred_bytes = 0;
         }
         result.push(e);
         Ok(result)
     }
+    fn reconcile_messages(
+        &mut self,
+        output: &mut Vec<V>,
+        positions: &BTreeMap<u64, usize>,
+        completed: bool,
+    ) {
+        if self.plain.is_empty() && self.deferred.is_empty() {
+            return;
+        }
+        let ids: BTreeMap<String, usize> = output
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| {
+                item["id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|id| (id.to_owned(), i))
+            })
+            .collect();
+        // A snapshot may already have omitted tools. Prefer IDs over shifted positions.
+        let mut sources: BTreeMap<u64, &str> = self
+            .deferred
+            .iter()
+            .map(|(&source, events)| {
+                let id = events
+                    .iter()
+                    .find_map(|e| e["item_id"].as_str().or_else(|| e["item"]["id"].as_str()))
+                    .unwrap_or_default();
+                (source, id)
+            })
+            .collect();
+        for (&source, message) in &self.plain {
+            if !message.id.is_empty() || !sources.contains_key(&source) {
+                sources.insert(source, &message.id);
+            }
+        }
+        for (&source, (_, id)) in &self.item_sources {
+            sources.insert(source, id);
+        }
+        let mut claimed = HashSet::new();
+        let mut destinations = BTreeMap::new();
+        // A validated call also occupies a public index, even if its original event was hidden.
+        if completed {
+            let calls: Vec<_> = output
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| tool(item))
+                .collect();
+            let mut known_indices = self.tool_indices.iter().copied();
+            for (index, item) in &calls {
+                let fallback = known_indices
+                    .next()
+                    .filter(|_| self.tool_indices.len() == calls.len());
+                let source = self
+                    .call_sources
+                    .get(field(item, "call_id"))
+                    .copied()
+                    .or(fallback);
+                if let Some(source) = source.filter(|source| !sources.contains_key(source)) {
+                    destinations.insert(source, *index);
+                    claimed.insert(*index);
+                }
+            }
+        }
+        for (&source, id) in &sources {
+            if let Some(&index) = ids.get(*id) {
+                if (!self.plain.contains_key(&source) || output[index]["type"] == "message")
+                    && claimed.insert(index)
+                {
+                    destinations.insert(source, index);
+                }
+            }
+        }
+        // Published reasoning and compaction also anchor omitted messages before tools.
+        let mut other_items = BTreeMap::<&str, std::collections::VecDeque<usize>>::new();
+        for (i, item) in output.iter().enumerate() {
+            if !claimed.contains(&i) && !tool(item) && item["type"] != "message" {
+                other_items
+                    .entry(field(item, "type"))
+                    .or_default()
+                    .push_back(i);
+            }
+        }
+        for (&source, (kind, id)) in &self.item_sources {
+            if destinations.contains_key(&source) {
+                continue;
+            }
+            if let Some(indices) = other_items.get_mut(kind.as_str()) {
+                if let Some(index) = indices
+                    .front()
+                    .copied()
+                    .filter(|&i| id.is_empty() || field(&output[i], "id").is_empty())
+                {
+                    indices.pop_front();
+                    destinations.insert(source, index);
+                    claimed.insert(index);
+                }
+            }
+        }
+        // Preserve order when every remaining message has a compatible counterpart.
+        // A later exact match may also be an earlier message's extended prefix.
+        let unmatched: Vec<_> = self
+            .plain
+            .iter()
+            .filter(|(source, _)| !destinations.contains_key(source))
+            .collect();
+        let snapshots: Vec<_> = output
+            .iter()
+            .enumerate()
+            .filter(|(i, item)| !claimed.contains(i) && item["type"] == "message")
+            .collect();
+        if unmatched.len() == snapshots.len()
+            && unmatched.iter().zip(&snapshots).all(|((_, m), (_, item))| {
+                (m.id.is_empty() || field(item, "id").is_empty()) && m.compatible(item)
+            })
+        {
+            for ((source, _), (index, _)) in unmatched.into_iter().zip(snapshots) {
+                destinations.insert(*source, index);
+                claimed.insert(index);
+            }
+        }
+        // Anonymous messages can move when the terminal snapshot skips an earlier item.
+        // Match exact first parts in source order before falling back to positions.
+        // Use every part as the lookup key so a shared prefix cannot claim another answer.
+        let mut anonymous = BTreeMap::<Vec<(bool, &str)>, std::collections::VecDeque<usize>>::new();
+        for (i, item) in output.iter().enumerate() {
+            if claimed.contains(&i) || item["type"] != "message" {
+                continue;
+            }
+            let parts = item["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|part| {
+                    let refusal = part["type"] == "refusal";
+                    (
+                        refusal,
+                        field(part, if refusal { "refusal" } else { "text" }),
+                    )
+                })
+                .collect();
+            anonymous.entry(parts).or_default().push_back(i);
+        }
+        for (&source, message) in &self.plain {
+            if destinations.contains_key(&source) || message.parts.is_empty() {
+                continue;
+            }
+            let key: Vec<_> = message
+                .parts
+                .values()
+                .map(|(refusal, text)| (*refusal, text.as_str()))
+                .collect();
+            if let Some(indices) = anonymous.get_mut(&key) {
+                if let Some(index) = indices
+                    .front()
+                    .copied()
+                    .filter(|&i| message.compatible(&output[i]))
+                {
+                    indices.pop_front();
+                    claimed.insert(index);
+                    destinations.insert(source, index);
+                }
+            }
+        }
+        // A terminal suffix can defeat exact matching. Compare forward and backward
+        // alignments so only unambiguous shifts are accepted, without a quadratic scan.
+        let remaining: Vec<_> = self
+            .plain
+            .iter()
+            .filter(|(source, message)| {
+                !destinations.contains_key(source) && !message.parts.is_empty()
+            })
+            .collect();
+        let candidates: Vec<_> = output
+            .iter()
+            .enumerate()
+            .filter(|(i, item)| !claimed.contains(i) && item["type"] == "message")
+            .collect();
+        if !candidates.is_empty() && candidates.len() < remaining.len() {
+            let mut forward = remaining.iter();
+            let earliest: Vec<_> = candidates
+                .iter()
+                .map(|(_, item)| forward.find(|(_, m)| m.compatible(item)).map(|(s, _)| **s))
+                .collect();
+            let mut backward = remaining.iter().rev();
+            for ((index, item), first) in candidates.into_iter().zip(earliest).rev() {
+                if let Some((source, _)) = backward.find(|(_, m)| m.compatible(item)) {
+                    if Some(**source) == first {
+                        destinations.insert(**source, index);
+                        claimed.insert(index);
+                    }
+                }
+            }
+        }
+        let mut tools = self.tool_indices.iter().copied().peekable();
+        let mut hidden = 0;
+        for (source, id) in sources {
+            while tools.next_if(|&t| t < source).is_some() {
+                hidden += 1;
+            }
+            if destinations.contains_key(&source) {
+                continue;
+            }
+            let matches = |index: usize| {
+                let item = &output[index];
+                !claimed.contains(&index)
+                    && (id.is_empty() || field(item, "id").is_empty())
+                    && !tool(item)
+                    && (self.structured.is_none() || item["type"] != "message")
+                    && self
+                        .item_sources
+                        .get(&source)
+                        .is_none_or(|(kind, _)| item["type"] == *kind)
+                    && self
+                        .plain
+                        .get(&source)
+                        .is_none_or(|message| message.compatible(item))
+            };
+            let unfiltered = positions.get(&source).copied();
+            let compact = (source as usize).saturating_sub(hidden);
+            let index = if !completed
+                && self.structured.is_none()
+                && hidden > 0
+                && compact < output.len()
+                && matches(compact)
+            {
+                Some(compact)
+            } else {
+                unfiltered.filter(|&i| matches(i))
+            };
+            if let Some(index) = index {
+                claimed.insert(index);
+                destinations.insert(source, index);
+            }
+        }
+        for (&source, (kind, id)) in &self.item_sources {
+            if let Some(&index) = destinations.get(&source) {
+                let item = &mut output[index];
+                if item["type"] == *kind && !id.is_empty() && field(item, "id").is_empty() {
+                    item["id"] = json!(id);
+                }
+            }
+        }
+        // Insert omitted messages before the next known item. Never replay deltas already sent.
+        let mut missing = BTreeMap::<usize, Vec<(u64, PartialMessage)>>::new();
+        for (source, message) in std::mem::take(&mut self.plain) {
+            if let Some(&index) = destinations.get(&source) {
+                message.merge(&mut output[index]);
+            } else if !message.parts.is_empty() || message.done.is_some() {
+                let before = destinations
+                    .range(source..)
+                    .next()
+                    .map(|(_, i)| *i)
+                    .unwrap_or_else(|| (source as usize).min(output.len()));
+                missing.entry(before).or_default().push((source, message));
+            }
+        }
+        let by_index: BTreeMap<_, _> = destinations
+            .into_iter()
+            .map(|(source, index)| (index, source))
+            .collect();
+        let mut buffered = std::mem::take(&mut self.deferred);
+        let retained = std::mem::take(output);
+        for (position, existing) in retained.into_iter().map(Some).chain([None]).enumerate() {
+            for (source, message) in missing.remove(&position).unwrap_or_default() {
+                let index = output.len();
+                let id = if message.id.is_empty() {
+                    format!("msg_{}", uuid::Uuid::new_v4().simple())
+                } else {
+                    message.id.clone()
+                };
+                let status = if completed { "completed" } else { "incomplete" };
+                let mut item = message.done.clone().unwrap_or_else(|| {
+                    json!({"id":id,"type":"message","role":"assistant","status":status,"content":[]})
+                });
+                if item["id"].is_null() {
+                    item["id"] = json!(id);
+                }
+                if item["status"].is_null() || completed {
+                    item["status"] = json!(status);
+                }
+                message.merge(&mut item);
+                if let Some(events) = buffered.remove(&source) {
+                    self.deferred
+                        .insert(index as u64, recovered_events(events, &item));
+                }
+                output.push(item);
+            }
+            if let Some(item) = existing {
+                if let Some(events) = by_index
+                    .get(&position)
+                    .and_then(|source| buffered.remove(source))
+                {
+                    let events = if item["type"] == "message" && self.structured.is_none() {
+                        recovered_events(events, &item)
+                    } else {
+                        events
+                    };
+                    self.deferred.insert(output.len() as u64, events);
+                }
+                output.push(item);
+            }
+        }
+    }
+}
+
+// Clients without streaming receive only the terminal snapshot. Keep it consistent with
+// the public deltas even when the upstream omitted the last message after a tool call.
+#[derive(Default)]
+struct PartialMessage {
+    id: String,
+    parts: BTreeMap<u64, (bool, String)>,
+    done: Option<V>,
+}
+fn completed_part(event: &V) -> Option<(bool, &str)> {
+    let (part, refusal) = match field(event, "type") {
+        "response.output_text.done" => (event, false),
+        "response.refusal.done" => (event, true),
+        "response.content_part.done" => match field(&event["part"], "type") {
+            "output_text" => (&event["part"], false),
+            "refusal" => (&event["part"], true),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some((
+        refusal,
+        part[if refusal { "refusal" } else { "text" }].as_str()?,
+    ))
+}
+
+impl PartialMessage {
+    fn record(&mut self, event: &V, done: bool) {
+        if let Some(id) = event["item_id"]
+            .as_str()
+            .or_else(|| event["item"]["id"].as_str())
+            .filter(|s| !s.is_empty())
+        {
+            self.id = id.to_owned();
+        }
+        if done {
+            self.done = Some(event["item"].clone());
+            for (index, part) in event["item"]["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .enumerate()
+            {
+                let refusal = part["type"] == "refusal";
+                let value = field(part, if refusal { "refusal" } else { "text" });
+                self.parts.insert(index as u64, (refusal, value.to_owned()));
+            }
+        } else if let Some((refusal, text)) = completed_part(event) {
+            let index = event["content_index"].as_u64().unwrap_or(0);
+            self.parts.insert(index, (refusal, text.to_owned()));
+        } else if let Some(text) = event["delta"].as_str() {
+            let index = event["content_index"].as_u64().unwrap_or(0);
+            self.parts
+                .entry(index)
+                .or_insert_with(|| (event["type"] == "response.refusal.delta", String::new()))
+                .1
+                .push_str(text);
+        }
+    }
+    fn compatible(&self, item: &V) -> bool {
+        let id = field(item, "id");
+        if item["type"] != "message" || (!self.id.is_empty() && !id.is_empty() && self.id != id) {
+            return false;
+        }
+        self.parts.iter().all(|(&i, (refusal, text))| {
+            let Some(part) = item["content"].get(i as usize) else {
+                return true;
+            };
+            part[if *refusal { "refusal" } else { "text" }]
+                .as_str()
+                .is_some_and(|s| s.starts_with(text) || text.starts_with(s))
+        })
+    }
+    fn merge(self, item: &mut V) {
+        if !self.id.is_empty() && field(item, "id").is_empty() {
+            item["id"] = json!(self.id);
+        }
+        if let Some(done) = &self.done {
+            for key in ["id", "role", "phase", "status"] {
+                if item.get(key).is_none()
+                    && done.get(key).is_some()
+                    && (key != "status" || done[key] == "completed")
+                {
+                    item[key] = done[key].clone();
+                }
+            }
+        }
+        let content = item["content"].as_array_mut().unwrap();
+        for (index, (refusal, text)) in self.parts {
+            let completed = self
+                .done
+                .as_ref()
+                .and_then(|done| done["content"].get(index as usize));
+            if let Some(part) = content.get_mut(index as usize) {
+                let key = if refusal { "refusal" } else { "text" };
+                if part[key].as_str().is_some_and(|old| text.starts_with(old)) {
+                    part[key] = json!(text);
+                }
+                if let Some(done) =
+                    completed.filter(|_| part[key].as_str().is_some_and(|s| s.starts_with(&text)))
+                {
+                    for (name, value) in done.as_object().unwrap() {
+                        if part.get(name).is_none() {
+                            part[name] = value.clone();
+                        }
+                    }
+                }
+            } else if let Some(done) = completed {
+                content.push(done.clone());
+            } else {
+                content.push(if refusal {
+                    json!({"type":"refusal","refusal":text})
+                } else {
+                    json!({"type":"output_text","text":text,"annotations":[]})
+                });
+            }
+        }
+    }
+}
+
+// Retain validated events and add only missing text before the item is marked done.
+fn recovered_events(mut events: Vec<V>, item: &V) -> Vec<V> {
+    let done = events
+        .iter()
+        .position(|e| e["type"] == "response.output_item.done")
+        .unwrap_or(events.len());
+    let mut seen = BTreeMap::<u64, String>::new();
+    for event in &events[..done] {
+        if matches!(
+            field(event, "type"),
+            "response.output_text.delta" | "response.refusal.delta"
+        ) {
+            seen.entry(event["content_index"].as_u64().unwrap_or(0))
+                .or_default()
+                .push_str(field(event, "delta"));
+        }
+    }
+    let mut missing = BTreeMap::new();
+    for (index, part) in item["content"].as_array().unwrap().iter().enumerate() {
+        let (kind, key) = if part["type"] == "refusal" {
+            ("response.refusal.delta", "refusal")
+        } else {
+            ("response.output_text.delta", "text")
+        };
+        let prefix = seen.get(&(index as u64)).map_or("", String::as_str);
+        if let Some(suffix) = field(part, key)
+            .strip_prefix(prefix)
+            .filter(|s| !s.is_empty())
+        {
+            missing.insert(
+                index as u64,
+                json!({"type":kind,"item_id":item["id"],"content_index":index,"delta":suffix}),
+            );
+        }
+    }
+    if let Some(event) = events.get_mut(done) {
+        event["item"] = item.clone();
+    }
+    let mut replay = Vec::with_capacity(events.len() + missing.len());
+    for (i, event) in events.into_iter().enumerate() {
+        if i == done {
+            replay.extend(std::mem::take(&mut missing).into_values());
+        } else if matches!(
+            field(&event, "type"),
+            "response.output_text.done" | "response.refusal.done" | "response.content_part.done"
+        ) {
+            if let Some(delta) = missing.remove(&event["content_index"].as_u64().unwrap_or(0)) {
+                replay.push(delta);
+            }
+        }
+        replay.push(event);
+    }
+    replay.extend(missing.into_values());
+    replay
 }
 
 fn final_message(item: &V, tool_turn: bool) -> bool {

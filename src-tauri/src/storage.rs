@@ -110,6 +110,37 @@ fn copy_permissions(source: &Path, target: &Path) -> Result<()> {
     }
     Ok(())
 }
+#[cfg(test)]
+pub(crate) fn stage_fixture(path: &Path, previous: &Value, next: &Value) -> Result<()> {
+    let mut temp = tempfile::NamedTempFile::new_in(path.parent().ok_or(IO)?).map_err(|_| IO)?;
+    copy_permissions(path, temp.path())?;
+    let journal = PendingRefresh::new(previous, next)?;
+    serde_json::to_writer(&mut temp, &journal).map_err(|_| IO)?;
+    temp.as_file().sync_all().map_err(|_| IO)?;
+    temp.persist_noclobber(path.with_extension("json.renewing"))
+        .map_err(|_| IO)?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn recover_fixture(path: &Path) -> Result<Value> {
+    let current = read_json(path)?;
+    let pending = path.with_extension("json.renewing");
+    if !pending.try_exists().map_err(|_| IO)? {
+        return Ok(current);
+    }
+    let journal = PendingRefresh::load(&pending)?;
+    if current != journal.next {
+        if !journal.matches(&current) {
+            return Err("stale");
+        }
+        credentials(&journal.next)?;
+        write_grant(path, &journal.next)?;
+    }
+    fs::remove_file(pending).map_err(|_| IO)?;
+    Ok(journal.next)
+}
+
 pub fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     regular(path)?;
     let mut f = tempfile::NamedTempFile::new_in(path.parent().ok_or(IO)?).map_err(|_| IO)?;
@@ -168,6 +199,8 @@ pub struct Account {
     pub enabled: bool,
     pub expires: Option<i64>,
     pub invalid: bool,
+    #[serde(skip)]
+    unreadable: bool,
     pub duplicate: bool,
     pub refresh: &'static str,
     #[serde(skip)]
@@ -175,10 +208,51 @@ pub struct Account {
     #[serde(skip)]
     pub auth: Option<Credentials>,
 }
+#[derive(Serialize, Deserialize)]
+struct SettingsRollback {
+    id: String,
+    previous: Option<String>,
+    published_hash: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PendingRefresh {
+    previous_hash: String,
+    old_key: String,
+    next: Value,
+}
+
+impl PendingRefresh {
+    fn new(previous: &Value, next: &Value) -> Result<Self> {
+        credentials(next)?;
+        if next.to_string().len() > MAX_JSON_BYTES {
+            return Err("invalid_oauth");
+        }
+        Ok(Self {
+            previous_hash: format!("{:x}", Sha256::digest(previous.to_string())),
+            old_key: refresh_key(previous),
+            next: next.clone(),
+        })
+    }
+    fn matches(&self, previous: &Value) -> bool {
+        format!("{:x}", Sha256::digest(previous.to_string())) == self.previous_hash
+            && refresh_key(previous) == self.old_key
+    }
+    fn load(path: &Path) -> Result<Self> {
+        regular(path)?;
+        if fs::metadata(path).map_err(|_| IO)?.len() > (MAX_JSON_BYTES + 512) as u64 {
+            return Err(IO);
+        }
+        serde_json::from_slice(&fs::read(path).map_err(|_| IO)?).map_err(|_| IO)
+    }
+}
+
 pub struct Store {
     pub db: Connection,
     pub dir: PathBuf,
     _lock: fs::File,
+    // Keep a rotated grant available for another write attempt if staging failed.
+    unstaged: std::cell::RefCell<HashMap<String, PendingRefresh>>,
 }
 
 // Decode old failures once so filtering works without reading large bodies on every refresh.
@@ -251,6 +325,14 @@ impl Store {
         )
         .map_err(|_| IO)?;
         backfill_handshake_outcomes(&db).map_err(|_| IO)?;
+        // Normalize historical malformed counts before queries aggregate them.
+        db.execute_batch(&format!(
+            "UPDATE requests SET input=NULL,cached_input=NULL WHERE input NOT BETWEEN 0 AND {max};
+            UPDATE requests SET output=NULL WHERE output NOT BETWEEN 0 AND {max};
+            UPDATE requests SET cached_input=NULL WHERE cached_input IS NOT NULL AND (input IS NULL OR cached_input NOT BETWEEN 0 AND input);",
+            max=bridge::MAX_USAGE_TOKENS,
+        ))
+        .map_err(|_| IO)?;
         // An interrupted exchange may have already rotated the refresh token.
         db.execute(
             "UPDATE settings SET value='failed' WHERE key LIKE 'refresh:%' AND value='pending'",
@@ -261,6 +343,7 @@ impl Store {
             db,
             dir,
             _lock: lock,
+            unstaged: Default::default(),
         };
         let secrets = store.secrets()?;
         if !secrets.key.is_empty() {
@@ -270,14 +353,19 @@ impl Store {
         // schedule such a grant until the user explicitly enables it.
         for entry in fs::read_dir(store.dir.join("accounts")).map_err(|_| IO)? {
             let path = entry.map_err(|_| IO)?.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("json") {
-                continue;
-            }
             let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
             if !Uuid::parse_str(id).is_ok_and(|v| v.to_string() == id) {
                 continue;
+            }
+            match path.extension().and_then(|s| s.to_str()) {
+                Some("deleting" | "renewing") => {
+                    store.finish_deletion(id)?;
+                    continue;
+                }
+                Some("json") => (),
+                _ => continue,
             }
             store
                 .db
@@ -289,7 +377,95 @@ impl Store {
         }
         Ok(store)
     }
+    // The database commit determines which side of the file operation survived.
+    fn finish_deletion(&self, id: &str) -> Result<()> {
+        let file = self.file(id)?;
+        let pending = file.with_extension("deleting");
+        regular(&pending)?;
+        let exists: bool = self
+            .db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM accounts WHERE id=?)",
+                [id],
+                |row| row.get(0),
+            )
+            .map_err(|_| IO)?;
+        if pending.try_exists().map_err(|_| IO)? {
+            if exists {
+                if file.try_exists().map_err(|_| IO)? {
+                    return Err(IO);
+                }
+                fs::rename(pending, &file).map_err(|_| IO)?;
+            } else {
+                fs::remove_file(pending).map_err(|_| IO)?;
+            }
+        }
+        // A failed deletion must leave any rotated credentials recoverable.
+        if !exists && !file.try_exists().map_err(|_| IO)? {
+            let rotating = file.with_extension("renewing");
+            regular(&rotating)?;
+            if rotating.try_exists().map_err(|_| IO)? {
+                fs::remove_file(rotating).map_err(|_| IO)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn settings_recovery_pending(&self) -> bool {
+        self.dir.join("secrets.rollback").is_file()
+    }
+
+    // Registry recovery can wait for permissions. Secrets must be restored before startup.
+    fn recover_settings(
+        &self,
+        for_write: bool,
+        finish: impl FnOnce(&str, bool) -> Result<()>,
+    ) -> Result<()> {
+        let backup = self.dir.join("secrets.rollback");
+        regular(&backup)?;
+        if !backup.try_exists().map_err(|_| IO)? {
+            return Ok(());
+        }
+        let load = || -> Result<SettingsRollback> {
+            serde_json::from_slice(&fs::read(&backup).map_err(|_| IO)?).map_err(|_| IO)
+        };
+        // New transactions persist their ID separately so committed reads need no journal access.
+        let id = match self.get("settings_journal")? {
+            Some(id) => id,
+            None => load()?.id,
+        };
+        let committed = self.get("settings_commit")?.as_ref() == Some(&id);
+        // Attempt both rollbacks even when a file is locked or registry access is denied.
+        let registry = finish(&id, committed);
+        if !committed {
+            let journal = load()?;
+            if journal.id != id {
+                return Err(IO);
+            }
+            let path = self.dir.join("secrets.json");
+            regular(&path)?;
+            // Only undo our own publication. Preserve any subsequent external edit.
+            if path.try_exists().map_err(|_| IO)?
+                && format!("{:x}", Sha256::digest(fs::read(&path).map_err(|_| IO)?))
+                    == journal.published_hash
+            {
+                match journal.previous {
+                    Some(previous) => atomic(&path, previous.as_bytes())?,
+                    None => fs::remove_file(path).map_err(|_| IO)?,
+                }
+            }
+        }
+        let cleanup = registry.and_then(|_| fs::remove_file(backup).map_err(|_| IO));
+        // Readers can use restored credentials. Writers must not replace a pending journal.
+        if for_write {
+            cleanup
+        } else {
+            Ok(())
+        }
+    }
+
     pub fn secrets(&self) -> Result<Secrets> {
+        self.recover_settings(false, crate::service::startup::finish)?;
         let path = self.dir.join("secrets.json");
         let secrets: Secrets = if path.try_exists().map_err(|_| IO)? {
             serde_json::from_value(read_json(&path)?).map_err(|_| IO)?
@@ -310,14 +486,14 @@ impl Store {
     #[cfg(test)]
     pub fn save_secrets(&self, s: &Secrets) -> Result<()> {
         let config = serde_json::to_string(&self.config()?).map_err(|_| IO)?;
-        self.save_settings(s, &config, || Ok(()), || Ok(()))
+        self.save_settings(s, &config, |_| Ok(()), |_, _| Ok(()))
     }
     pub fn save_settings(
         &self,
         s: &Secrets,
         config: &str,
-        apply: impl FnOnce() -> Result<()>,
-        undo: impl FnOnce() -> Result<()>,
+        apply: impl FnOnce(&str) -> Result<()>,
+        finish: impl FnOnce(&str, bool) -> Result<()>,
     ) -> Result<()> {
         let bytes = serde_json::to_vec_pretty(s).map_err(|_| IO)?;
         if bytes.len() > MAX_JSON_BYTES {
@@ -325,11 +501,19 @@ impl Store {
         }
         let path = self.dir.join("secrets.json");
         regular(&path)?;
-        let previous = match fs::read(&path) {
+        self.recover_settings(true, crate::service::startup::finish)?;
+        let previous = match fs::read_to_string(&path) {
             Ok(data) => Some(data),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(_) => return Err(IO),
         };
+        let journal = SettingsRollback {
+            id: Uuid::new_v4().to_string(),
+            previous,
+            published_hash: format!("{:x}", Sha256::digest(&bytes)),
+        };
+        let backup = self.dir.join("secrets.rollback");
+        self.set("settings_journal", &journal.id)?;
         let tx = self.db.unchecked_transaction().map_err(|_| IO)?;
         self.set("config", config)?;
         if s.key.is_empty() {
@@ -338,16 +522,19 @@ impl Store {
         } else {
             self.require_key()?;
         }
-        atomic(&path, &bytes)?;
-        if let Err(error) = apply().and_then(|_| tx.commit().map_err(|_| IO)) {
-            let restored = undo();
-            match previous {
-                Some(data) => atomic(&path, &data)?,
-                None => fs::remove_file(&path).map_err(|_| IO)?,
-            }
-            restored?;
+        self.set("settings_commit", &journal.id)?;
+        atomic(&backup, &serde_json::to_vec(&journal).map_err(|_| IO)?)?;
+        if let Err(error) = atomic(&path, &bytes) {
+            fs::remove_file(backup).map_err(|_| IO)?;
             return Err(error);
         }
+        let result = apply(&journal.id).and_then(|_| tx.commit().map_err(|_| IO));
+        if let Err(error) = result {
+            self.recover_settings(true, finish)?;
+            return Err(error);
+        }
+        // SQLite committed. A locked journal is reported in status and retried on the next read.
+        let _ = self.recover_settings(false, finish);
         Ok(())
     }
     pub fn get(&self, key: &str) -> Result<Option<String>> {
@@ -371,6 +558,32 @@ impl Store {
         Ok(self.dir.join("accounts").join(format!("{id}.json")))
     }
     pub fn accounts(&self) -> Result<Vec<Account>> {
+        let mut rows = self.read_accounts()?;
+        let mut retry = std::collections::HashSet::new();
+        let mut changed = false;
+        for row in &rows {
+            let pending = self.file(&row.id)?.with_extension("renewing");
+            if self.stage_refresh(&row.id).is_err() {
+                continue;
+            }
+            if pending.try_exists().map_err(|_| IO)? {
+                changed = true;
+                if self.finish_refresh(&row.id).is_err() && pending.try_exists().map_err(|_| IO)? {
+                    retry.insert(row.id.clone());
+                }
+            }
+        }
+        if changed {
+            rows = self.read_accounts()?;
+            for row in &mut rows {
+                if retry.contains(&row.id) {
+                    row.refresh = "pending";
+                }
+            }
+        }
+        Ok(rows)
+    }
+    fn read_accounts(&self) -> Result<Vec<Account>> {
         let mut stmt = self
             .db
             .prepare("SELECT id,label,weight,enabled FROM accounts ORDER BY rowid")
@@ -382,7 +595,17 @@ impl Store {
         let rows = stmt
             .query_map([], |r| {
                 let id: String = r.get(0)?;
-                let grant = self.file(&id).and_then(|p| read_json(&p)).ok();
+                let (grant, unreadable) = match self.file(&id).and_then(|p| {
+                    if p.try_exists().map_err(|_| IO)? {
+                        read_json(&p).map(Some)
+                    } else {
+                        Ok(None)
+                    }
+                }) {
+                    Ok(value) => (value, false),
+                    Err(IO) => (None, true),
+                    Err(_) => (None, false),
+                };
                 let auth = grant.as_ref().and_then(|v| credentials(v).ok());
                 let key = grant.as_ref().and_then(grant_key);
                 if let Some(key) = &key {
@@ -396,15 +619,12 @@ impl Store {
                     },
                     _ => "manual",
                 };
-                let mut duplicate = false;
                 if let Some(auth) = &auth {
                     let count = tokens.entry(Sha256::digest(&auth.token)).or_insert(0usize);
                     *count += 1;
-                    duplicate = *count > 1;
                     if let Some(identity) = &auth.identity {
                         let count = identities.entry(identity.clone()).or_insert(0usize);
                         *count += 1;
-                        duplicate |= *count > 1;
                     }
                 }
                 Ok(Account {
@@ -415,13 +635,48 @@ impl Store {
                     weight: r.get(2)?,
                     enabled: r.get(3)?,
                     invalid: auth.is_none(),
-                    duplicate,
+                    unreadable,
+                    duplicate: false,
                     expires: auth.as_ref().and_then(|a| a.expires),
                     auth,
                 })
             })
             .map_err(|_| IO)?;
         let mut accounts = rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|_| IO)?;
+        // Prefer a usable grant, keeping row order as the tie breaker and in the UI.
+        let now = chrono::Utc::now().timestamp();
+        let mut order: Vec<_> = (0..accounts.len()).collect();
+        order.sort_by_key(|&i| {
+            let a = &accounts[i];
+            (!a.enabled, a.expires.is_some_and(|end| end <= now))
+        });
+        let mut selected_refresh = std::collections::HashSet::new();
+        let mut selected_tokens = std::collections::HashSet::new();
+        let mut selected_identities = std::collections::HashSet::new();
+        for i in order {
+            let account = &mut accounts[i];
+            if let Some(auth) = &account.auth {
+                let token = Sha256::digest(&auth.token);
+                account.duplicate = selected_tokens.contains(&token)
+                    || account
+                        .refresh_key
+                        .as_ref()
+                        .is_some_and(|key| selected_refresh.contains(key))
+                    || auth
+                        .identity
+                        .as_ref()
+                        .is_some_and(|id| selected_identities.contains(id));
+                if !account.duplicate {
+                    selected_tokens.insert(token);
+                    if let Some(key) = &account.refresh_key {
+                        selected_refresh.insert(key.clone());
+                    }
+                    if let Some(id) = &auth.identity {
+                        selected_identities.insert(id.clone());
+                    }
+                }
+            }
+        }
         // Even the first copy must not spend a refresh token if saving the
         // rotated grant would fail the identity check against another file.
         for account in &mut accounts {
@@ -439,6 +694,13 @@ impl Store {
             }
         }
         Ok(accounts)
+    }
+    pub(crate) fn accounts_for_grant(&self) -> Result<Vec<Account>> {
+        let rows = self.accounts()?;
+        if rows.iter().any(|a| a.unreadable) {
+            return Err(IO);
+        }
+        Ok(rows)
     }
     pub fn duplicate(&self, v: &Value) -> Result<Option<String>> {
         self.check_grant(v, None)
@@ -461,7 +723,16 @@ impl Store {
             return Err("expired");
         }
         let mut id = None;
-        for account in self.accounts()? {
+        // Recovery already owns the pending grant. Inspect files without restarting recovery.
+        let rows = if renewing.is_some() {
+            self.read_accounts()?
+        } else {
+            self.accounts()?
+        };
+        for account in rows {
+            if account.unreadable {
+                return Err(IO);
+            }
             let same_refresh = key.is_some() && account.refresh_key == key;
             let Some(auth) = account.auth else {
                 if same_refresh {
@@ -506,6 +777,7 @@ impl Store {
             .map_err(|_| IO)?;
         }
         write_grant(&path, &v)?;
+        self.unstaged.get_mut().remove(&id);
         tx.commit().map_err(|_| IO)?;
         Ok(id)
     }
@@ -521,34 +793,129 @@ impl Store {
         {
             return Err("invalid_export_path");
         }
-        let grant = read_json(&self.file(id)?)?;
+        let file = self.file(id)?;
+        self.stage_refresh(id)?;
+        if file
+            .with_extension("renewing")
+            .try_exists()
+            .map_err(|_| IO)?
+        {
+            self.finish_refresh(id)?;
+        }
+        let grant = read_json(&file)?;
         credentials(&grant)?;
+        if let Some(key) = grant_key(&grant) {
+            match self.get(&key)?.as_deref() {
+                Some("pending") => return Err("busy"),
+                Some(_) => return Err("refresh_failed"),
+                None => (),
+            }
+        }
         write_grant(dest, &grant)
     }
     pub fn save_refresh(&self, id: &str, previous: &Value, next: &Value) -> Result<()> {
-        let path = self.file(id)?;
-        if read_json(&path)? != *previous {
+        // The upstream may have consumed the old grant. Persist its replacement before
+        // opening any account files that could have been locked during the exchange.
+        let journal = PendingRefresh::new(previous, next)?;
+        self.unstaged.borrow_mut().insert(id.to_owned(), journal);
+        self.stage_refresh(id)?;
+        self.finish_refresh(id)
+    }
+
+    pub fn flush_rotations(&self) -> Result<()> {
+        let ids: Vec<_> = self.unstaged.borrow().keys().cloned().collect();
+        for id in ids {
+            // Retry every account even if an earlier write failed.
+            let _ = self.stage_refresh(&id);
+        }
+        if self.unstaged.borrow().is_empty() {
+            Ok(())
+        } else {
+            Err("rotation_unsaved")
+        }
+    }
+
+    fn stage_refresh(&self, id: &str) -> Result<()> {
+        let mut grants = self.unstaged.borrow_mut();
+        let Some(journal) = grants.get(id) else {
+            return Ok(());
+        };
+        if !self
+            .db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM accounts WHERE id=?)",
+                [id],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(|_| IO)?
+        {
+            grants.remove(id);
             return Err("stale");
         }
-        if self
-            .check_grant(next, Some(previous))?
-            .is_some_and(|other| other != id)
-        {
-            return Err("duplicate");
+        let pending = self.file(id)?.with_extension("renewing");
+        regular(&pending)?;
+        if pending.try_exists().map_err(|_| IO)? {
+            return Err(IO);
         }
-        write_grant(&path, next)
+        atomic(&pending, &serde_json::to_vec(journal).map_err(|_| IO)?)?;
+        grants.remove(id);
+        Ok(())
     }
+
+    fn finish_refresh(&self, id: &str) -> Result<()> {
+        let file = self.file(id)?;
+        let pending = file.with_extension("renewing");
+        let journal = PendingRefresh::load(&pending)?;
+        let key = &journal.old_key;
+        if !key
+            .strip_prefix("refresh:")
+            .is_some_and(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+        {
+            return Err(IO);
+        }
+        let current = read_json(&file)?;
+        if current != journal.next {
+            if !journal.matches(&current) {
+                fs::remove_file(pending).map_err(|_| IO)?;
+                return Err("stale");
+            }
+            if self
+                .check_grant(&journal.next, Some(&current))?
+                .is_some_and(|other| other != id)
+            {
+                return Err("duplicate");
+            }
+            write_grant(&file, &journal.next)?;
+        }
+        if refresh_key(&journal.next) == *key {
+            self.db
+                .execute("DELETE FROM settings WHERE key=?", [key])
+                .map_err(|_| IO)?;
+        } else {
+            self.set(key, "rotated")?;
+        }
+        fs::remove_file(pending).map_err(|_| IO)
+    }
+    #[cfg(test)]
     pub fn edit(&self, id: &str, label: &str, enabled: bool, weight: i32) -> Result<()> {
-        if label.trim().is_empty()
-            || label.encode_utf16().count() > 254
-            || !(1..=100).contains(&weight)
+        self.patch_account(id, Some(label), Some(enabled), Some(weight))
+    }
+    pub fn patch_account(
+        &self,
+        id: &str,
+        label: Option<&str>,
+        enabled: Option<bool>,
+        weight: Option<i32>,
+    ) -> Result<()> {
+        if label.is_some_and(|v| v.trim().is_empty() || v.encode_utf16().count() > 254)
+            || weight.is_some_and(|v| !(1..=100).contains(&v))
         {
             return Err("invalid_account");
         }
         if self
             .db
             .execute(
-                "UPDATE accounts SET label=?,enabled=?,weight=? WHERE id=?",
+                "UPDATE accounts SET label=coalesce(?,label),enabled=coalesce(?,enabled),weight=coalesce(?,weight) WHERE id=?",
                 params![label, enabled, weight, id],
             )
             .map_err(|_| IO)?
@@ -560,6 +927,7 @@ impl Store {
     }
     pub fn remove(&mut self, id: &str) -> Result<()> {
         let path = self.file(id)?;
+        self.finish_deletion(id)?;
         let tx = self.db.transaction().map_err(|_| IO)?;
         if tx
             .execute("DELETE FROM accounts WHERE id=?", [id])
@@ -569,9 +937,15 @@ impl Store {
             return Err(IO);
         }
         if path.try_exists().map_err(|_| IO)? {
-            fs::remove_file(path).map_err(|_| IO)?
+            regular(&path)?;
+            fs::rename(&path, path.with_extension("deleting")).map_err(|_| IO)?
         }
-        tx.commit().map_err(|_| IO)
+        let result = tx.commit().map_err(|_| IO);
+        if result.is_ok() {
+            self.unstaged.get_mut().remove(id);
+        }
+        self.finish_deletion(id)?;
+        result
     }
 }
 

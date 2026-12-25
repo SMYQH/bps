@@ -16,6 +16,8 @@ pub struct TestResult {
     upstream: Exchange,
     status: &'static str,
     text: String,
+    #[serde(skip)]
+    parts: std::collections::BTreeMap<(u64, u64), String>,
 }
 
 fn input(model: &str, history: Vec<Turn>, prompt: &str) -> Value {
@@ -43,6 +45,14 @@ fn head(start: String, headers: &reqwest::header::HeaderMap) -> String {
 }
 
 impl TestResult {
+    fn complete_part(&mut self, index: (u64, u64), full: &str, delta: &mut impl FnMut(&str)) {
+        let prior = self.parts.entry(index).or_default();
+        if let Some(suffix) = full.strip_prefix(prior.as_str()).filter(|s| !s.is_empty()) {
+            delta(suffix);
+        }
+        full.clone_into(prior);
+    }
+
     fn event(&mut self, line: &[u8], delta: &mut impl FnMut(&str)) {
         let Some(raw) = line.strip_prefix(b"data:") else {
             return;
@@ -50,11 +60,51 @@ impl TestResult {
         let Ok(v) = serde_json::from_slice::<Value>(raw) else {
             return;
         };
+        let index = v["output_index"].as_u64().unwrap_or(0);
         match v["type"].as_str() {
             Some("response.output_text.delta" | "response.refusal.delta") => {
                 if let Some(s) = v["delta"].as_str() {
+                    self.parts
+                        .entry((index, v["content_index"].as_u64().unwrap_or(0)))
+                        .or_default()
+                        .push_str(s);
                     self.text.push_str(s);
                     delta(s);
+                }
+            }
+            Some(
+                "response.output_text.done"
+                | "response.refusal.done"
+                | "response.content_part.done",
+            ) => {
+                let full = match v["type"].as_str() {
+                    Some("response.output_text.done") => v["text"].as_str(),
+                    Some("response.refusal.done") => v["refusal"].as_str(),
+                    _ => match v["part"]["type"].as_str() {
+                        Some("output_text") => v["part"]["text"].as_str(),
+                        Some("refusal") => v["part"]["refusal"].as_str(),
+                        _ => None,
+                    },
+                };
+                if let Some(full) = full {
+                    self.complete_part(
+                        (index, v["content_index"].as_u64().unwrap_or(0)),
+                        full,
+                        delta,
+                    );
+                    self.text = self.parts.values().map(String::as_str).collect();
+                }
+            }
+            Some("response.output_item.done") if v["item"]["type"] == "message" => {
+                if let Some(parts) = v["item"]["content"].as_array() {
+                    for (i, part) in parts.iter().enumerate() {
+                        let Some(full) = part["text"].as_str().or_else(|| part["refusal"].as_str())
+                        else {
+                            continue;
+                        };
+                        self.complete_part((index, i as u64), full, delta);
+                    }
+                    self.text = self.parts.values().map(String::as_str).collect();
                 }
             }
             Some("response.completed" | "response.incomplete") => {
@@ -78,7 +128,8 @@ impl TestResult {
                         }
                     }
                 }
-                if !text.is_empty() {
+                if !text.is_empty() && (self.status == "completed" || !self.text.starts_with(&text))
+                {
                     self.text = text
                 }
             }
@@ -158,12 +209,45 @@ async fn send(
         Ok::<_, reqwest::Error>(())
     };
     tokio::select! {
+        biased;
         _=token.cancelled()=>result.status="cancelled",
         outcome=read=>if outcome.is_err(){result.status="failed"}
     }
     result.response.push_str(&String::from_utf8_lossy(&bytes));
     result.upstream = std::mem::take(&mut *trace.lock().unwrap());
     Ok(result)
+}
+
+// A synchronous cancel command can overtake an async IPC request.
+#[derive(Default)]
+pub struct Tests {
+    active: Option<(String, CancellationToken)>,
+    early: std::collections::VecDeque<String>,
+}
+impl Tests {
+    pub fn cancel(&mut self, id: String) {
+        if let Some((active, token)) = &self.active {
+            if *active == id {
+                token.cancel();
+            }
+        } else {
+            if self.early.len() >= 16 {
+                self.early.pop_front();
+            }
+            self.early.push_back(id);
+        }
+    }
+    fn begin(&mut self, id: String) -> Result<CancellationToken> {
+        if self.early.contains(&id) {
+            return Err("cancelled");
+        }
+        if self.active.is_some() {
+            return Err("busy");
+        }
+        let token = CancellationToken::new();
+        self.active = Some((id, token.clone()));
+        Ok(token)
+    }
 }
 
 #[tauri::command]
@@ -174,35 +258,36 @@ pub async fn playground(
     prompt: String,
     history: Vec<Turn>,
     session: String,
+    attempt: String,
 ) -> Result<TestResult> {
-    if !d.service.lock().await.running() {
-        return Err("start_first");
-    }
-    let (port, key) = {
-        let s = d.store.lock().unwrap();
-        (s.config()?.port, s.secrets()?.key)
-    };
-    let token = CancellationToken::new();
-    {
-        let mut slot = d.testing.lock().unwrap();
-        if slot.is_some() {
-            return Err("busy");
+    let token = d.testing.lock().unwrap().begin(attempt)?;
+    let result = async {
+        if !tokio::select! {
+            biased;
+            _=token.cancelled()=>return Err("cancelled"),
+            service=d.service.lock()=>service.running(),
+        } {
+            return Err("start_first");
         }
-        *slot = Some(token.clone());
+        let (port, key) = {
+            let s = d.store.lock().unwrap();
+            (s.config()?.port, s.secrets()?.key)
+        };
+        send(
+            port,
+            &key,
+            &session,
+            input(&model, history, &prompt),
+            &d.capture,
+            &token,
+            |text| {
+                let _ = app.emit_to("main", "delta", text);
+            },
+        )
+        .await
     }
-    let result = send(
-        port,
-        &key,
-        &session,
-        input(&model, history, &prompt),
-        &d.capture,
-        &token,
-        |text| {
-            let _ = app.emit_to("main", "delta", text);
-        },
-    )
     .await;
-    *d.testing.lock().unwrap() = None;
+    d.testing.lock().unwrap().active = None;
     result
 }
 
@@ -210,6 +295,51 @@ pub async fn playground(
 mod tests {
     use super::*;
     use axum::{routing::post, Router};
+
+    #[test]
+    fn cancellation_is_bound_to_one_attempt() {
+        let mut tests = Tests::default();
+        tests.cancel("early".into());
+        assert_eq!(tests.begin("early".into()).unwrap_err(), "cancelled");
+        let token = tests.begin("live".into()).unwrap();
+        tests.cancel("late".into());
+        assert!(!token.is_cancelled());
+        tests.cancel("live".into());
+        assert!(token.is_cancelled());
+    }
+    #[test]
+    fn completed_message_parts_survive_failure_once() {
+        for delta in ["", "hel", "hello"] {
+            let mut result = TestResult::default();
+            if !delta.is_empty() {
+                result.event(format!("data: {}",json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":delta})).as_bytes(), &mut |_| {});
+            }
+            result.event(br#"data: {"type":"response.output_item.done","output_index":0,"item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"},{"type":"refusal","refusal":"!"}]}}"#, &mut |_| {});
+            result.event(br#"data: {"type":"response.failed"}"#, &mut |_| {});
+            assert_eq!(result.text, "hello!");
+        }
+    }
+    #[test]
+    fn completed_parts_survive_disconnect_without_item_completion() {
+        let mut result = TestResult::default();
+        let mut chunks = Vec::new();
+        for event in [
+            json!({"type":"response.output_text.delta","content_index":0,"delta":"partial"}),
+            json!({"type":"response.output_text.done","content_index":0,"text":"partial answer"}),
+            json!({"type":"response.content_part.done","content_index":0,"part":{"type":"output_text","text":"partial answer"}}),
+            json!({"type":"response.refusal.done","content_index":1,"refusal":"no"}),
+            json!({"type":"response.content_part.done","content_index":1,"part":{"type":"refusal","refusal":"no"}}),
+            json!({"type":"response.content_part.done","output_index":1,"content_index":0,"part":{"type":"output_text","text":"!"}}),
+            json!({"type":"response.failed"}),
+        ] {
+            result.event(format!("data: {event}").as_bytes(), &mut |s| {
+                chunks.push(s.to_owned())
+            });
+        }
+        assert_eq!(result.status, "failed");
+        assert_eq!(result.text, "partial answerno!");
+        assert_eq!(chunks, ["partial", " answer", "no", "!"]);
+    }
 
     #[test]
     fn incomplete_snapshot_keeps_partial_message() {

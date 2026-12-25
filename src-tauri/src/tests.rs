@@ -216,3 +216,30 @@ fn tampered_update_rejected() {
     bytes[1] ^= 1;
     assert!(key.verify(&bytes, &sig, true).is_err())
 }
+
+#[test]
+fn negative_usage_is_missing_in_new_and_legacy_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = storage::Store::open(dir.path().into()).unwrap();
+    s.record(&bridge::Summary {
+        id: "negative".into(),
+        at: chrono::Utc::now().timestamp_millis(),
+        input: Some(-1),
+        cached_input: Some(0),
+        output: Some(-3),
+        ..Default::default()
+    })
+    .unwrap();
+    let check = |s: &storage::Store| {
+        let row = s.metrics(&Default::default()).unwrap().rows.remove(0);
+        assert_eq!(
+            (row.input, row.cached_input, row.output),
+            (None, None, None)
+        );
+    };
+    check(&s);
+    s.db.execute("UPDATE requests SET input=-1,cached_input=0,output=-3", [])
+        .unwrap();
+    drop(s);
+    check(&storage::Store::open(dir.path().into()).unwrap());
+}

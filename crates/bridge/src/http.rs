@@ -38,6 +38,12 @@ pub struct Model {
     pub effort: String,
     pub accounts: Vec<String>,
 }
+// Limit a single request to a signed 32-bit token count before computing costs.
+pub const MAX_USAGE_TOKENS: i64 = i32::MAX as i64;
+pub fn valid_usage(value: Option<i64>) -> Option<i64> {
+    value.filter(|n| (0..=MAX_USAGE_TOKENS).contains(n))
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Summary {
     pub id: String,
@@ -146,6 +152,8 @@ fn capacity_is_available_when_reporting_starts() {
     pool.replace(vec![crate::scheduler::Route {
         id: "one".into(),
         token: "test".into(),
+        identity: None,
+        refresh_key: None,
         weight: 1,
         expires: None,
     }]);
@@ -534,10 +542,27 @@ async fn respond(State(b): State<Bridge>, h: HeaderMap, request: Request) -> Res
         let result = tokio::select! {
             _ = b.cancel.cancelled() => return,
             _ = tx.closed() => return,
-            r = pump(&mut ws, q, &tx, &mut run, payload) => r,
+            r = pump(&mut ws, &mut q, &tx, &mut run, payload) => r,
         };
         if let Err(reason) = result {
             run.log.row.outcome = reason.into();
+            if reason != "slow_client" && reason != "cancelled" {
+                let replay = async {
+                    for event in q.partial_text() {
+                        if tx.send(event).await.is_err() {
+                            break;
+                        }
+                        run.log
+                            .row
+                            .first_ms
+                            .get_or_insert_with(|| run.log.started.elapsed().as_millis() as i64);
+                    }
+                };
+                tokio::select! {
+                    _ = b.cancel.cancelled() => return,
+                    _ = timeout(Duration::from_secs(2), replay) => (),
+                }
+            }
             let reason = Prepared::client_error(reason);
             let code = if reason == "limited" {
                 "rate_limit_exceeded"
@@ -712,7 +737,7 @@ async fn heartbeat_does_not_extend_idle_timeout() {
 
 async fn pump(
     ws: &mut Socket,
-    mut q: Prepared,
+    q: &mut Prepared,
     tx: &mpsc::Sender<V>,
     run: &mut Run,
     payload: Bytes,
@@ -749,16 +774,16 @@ async fn pump(
         );
         if run.upstream_terminal {
             let usage = &v["response"]["usage"];
-            run.log.row.input = usage["input_tokens"].as_i64();
+            run.log.row.input = valid_usage(usage["input_tokens"].as_i64());
             run.log.row.cached_input = usage["input_tokens_details"]["cached_tokens"]
                 .as_i64()
                 .filter(|&n| n >= 0 && run.log.row.input.is_some_and(|input| n <= input));
-            run.log.row.output = usage["output_tokens"].as_i64();
+            run.log.row.output = valid_usage(usage["output_tokens"].as_i64());
         }
         let errors = [&v["response"]["error"], &v["error"], &v];
         let failed = match v["type"].as_str() {
             Some("error" | "response.failed") => true,
-            Some("response.incomplete") => {
+            Some("response.completed" | "response.incomplete") => {
                 !v["response"]["error"].is_null()
                     || !v["error"].is_null()
                     || !v["code"].is_null()

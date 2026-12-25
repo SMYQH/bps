@@ -160,7 +160,11 @@ export function Playground({ s, t, run, error }: PageProps) {
   } | null>(null);
   const [inspect, setInspect] = useState<Inspection | null>(null);
   const thread = useRef<HTMLDivElement>(null);
-  const attempt = useRef<{ cancelled: boolean; sent: boolean } | null>(null);
+  const attempt = useRef<{
+    id: string;
+    cancelled: boolean;
+    sent: boolean;
+  } | null>(null);
   const stick = useRef(true);
   const editor = useRef<HTMLTextAreaElement>(null);
   const busy = pending !== null;
@@ -205,7 +209,7 @@ export function Playground({ s, t, run, error }: PageProps) {
     )
       return;
     stick.current = true;
-    const current = { cancelled: false, sent: false };
+    const current = { id: crypto.randomUUID(), cancelled: false, sent: false };
     attempt.current = current;
     setPending({ prompt, text: "" });
     setPrompt("");
@@ -221,6 +225,7 @@ export function Playground({ s, t, run, error }: PageProps) {
       current.sent = true;
       choose(model);
       const result = await invoke<Result>("playground", {
+        attempt: current.id,
         prompt,
         model,
         history,
@@ -358,8 +363,9 @@ export function Playground({ s, t, run, error }: PageProps) {
               onClick={() => {
                 const current = attempt.current;
                 if (!current || current.cancelled) return;
-                if (current.sent) void run("cancel_test");
-                else current.cancelled = true;
+                current.cancelled = true;
+                if (current.sent)
+                  void run("cancel_test", { attempt: current.id });
               }}
             >
               <Square />

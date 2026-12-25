@@ -28,12 +28,14 @@ function AccountRow({ a, s, run, t }: PageProps & { a: Account }) {
   const [name, setName] = useState(a.label),
     [weight, setWeight] = useState(a.weight);
   const [used, cool, rejected] = s.status[a.id] ?? [0, 0, false];
-  const edit = (enabled: boolean, label: string, weight: number) =>
-    run(
-      "edit_account",
-      { id: a.id, label, enabled, weight },
-      t("Saved", "已保存"),
-    );
+  const [editing, setEditing] = useState(false);
+  const edit = async (
+    fields: { enabled: boolean } | { label: string; weight: number },
+  ) => {
+    setEditing(true);
+    await run("edit_account", { id: a.id, ...fields }, t("Saved", "已保存"));
+    setEditing(false);
+  };
   return (
     <section className="account-card">
       <div className="line spread">
@@ -63,7 +65,8 @@ function AccountRow({ a, s, run, t }: PageProps & { a: Account }) {
           <input
             type="checkbox"
             checked={a.enabled}
-            onChange={(e) => edit(e.target.checked, a.label, a.weight)}
+            disabled={editing}
+            onChange={(e) => edit({ enabled: e.target.checked })}
           />
           {t("Enabled", "启用")}
         </label>
@@ -114,12 +117,13 @@ function AccountRow({ a, s, run, t }: PageProps & { a: Account }) {
         </label>
         <Button
           disabled={
+            editing ||
             !name.trim() ||
             !Number.isInteger(weight) ||
             weight < 1 ||
             weight > 100
           }
-          onClick={() => edit(a.enabled, name, weight)}
+          onClick={() => edit({ label: name, weight })}
         >
           <Save />
           {t("Save", "保存")}
@@ -398,6 +402,7 @@ export function Accounts(props: PageProps) {
   );
 }
 export function Models({ s, t, run }: PageProps) {
+  const [saving, setSaving] = useState(false);
   const [models, set] = useState(s.config.models);
   const invalid = models.some((m) => !/^[a-zA-Z0-9._/-]{1,120}$/.test(m.id));
   const duplicate = new Set(models.map((m) => m.id)).size !== models.length;
@@ -504,14 +509,12 @@ export function Models({ s, t, run }: PageProps) {
         </Button>
         <Button
           variant="default"
-          disabled={s.running || invalid || duplicate}
-          onClick={() =>
-            run(
-              "save",
-              { config: { ...s.config, models }, autostart: s.autostart },
-              t("Saved", "已保存"),
-            )
-          }
+          disabled={saving || s.running || invalid || duplicate}
+          onClick={async () => {
+            setSaving(true);
+            await run("save_models", { models }, t("Saved", "已保存"));
+            setSaving(false);
+          }}
         >
           <Save />
           {t("Save models", "保存模型")}
@@ -525,7 +528,8 @@ export function Models({ s, t, run }: PageProps) {
 }
 export function Settings({ s, t, run }: PageProps) {
   const [config, set] = useState(s.config),
-    [auto, toggle] = useState(s.autostart),
+    [saving, setSaving] = useState(false),
+    [auto, toggle] = useState<boolean | null>(null),
     [key, setKey] = useState<string | null>(null),
     [proxy, setProxy] = useState<string | null>(null);
   const invalidPort =
@@ -649,8 +653,13 @@ export function Settings({ s, t, run }: PageProps) {
           <label className="line">
             <input
               type="checkbox"
-              checked={auto}
-              onChange={(e) => toggle(e.target.checked)}
+              checked={auto ?? s.autostart}
+              disabled={saving}
+              onChange={(e) =>
+                toggle(
+                  e.target.checked === s.autostart ? null : e.target.checked,
+                )
+              }
             />
             {t("Launch at Windows sign-in", "登录 Windows 时启动")}
           </label>
@@ -661,6 +670,49 @@ export function Settings({ s, t, run }: PageProps) {
             "代理始终手动启动。关闭窗口后应用驻留托盘。",
           )}
         </p>
+        {s.settingsRecoveryPending && (
+          <p className="notice" role="alert">
+            {t(
+              "Settings cleanup is pending. Check file locks and Windows startup permissions. The app will retry automatically.",
+              "设置恢复或清理尚未完成。请检查文件占用和 Windows 启动项权限。应用会自动重试。",
+            )}
+          </p>
+        )}
+        {s.otherAutostart && (
+          <div className="notice">
+            <p>
+              {t(
+                "A different copy is registered at Windows sign-in.",
+                "登录 Windows 时将启动另一个副本。",
+              )}
+            </p>
+            <code>{s.otherAutostart}</code>
+            <Button
+              onClick={() =>
+                confirm(
+                  t(
+                    "Remove this startup entry? The other application will stay installed.",
+                    "移除此启动项？不会删除另一个应用。",
+                  ),
+                ) && run("remove_other_startup", { expected: s.otherAutostart })
+              }
+            >
+              {t("Remove old startup entry", "移除旧启动项")}
+            </Button>
+          </div>
+        )}
+        {s.machineAutostart && (
+          <p className="notice">
+            {t(
+              "A system-wide startup entry also exists. This switch only controls your user entry. Ask an administrator to review the following entry before removing it.",
+              "检测到系统级启动项。此开关仅控制当前用户。请由管理员核实以下启动项后再移除。",
+            )}
+            <code>
+              {String.raw`HKLM\Software\Microsoft\Windows\CurrentVersion\Run`} ·{" "}
+              {s.portable ? "Smarter GPT Portable" : "Smarter GPT"}
+            </code>
+          </p>
+        )}
         <code>{s.dir}</code>
         <p>
           {t(
@@ -671,19 +723,28 @@ export function Settings({ s, t, run }: PageProps) {
       </section>
       <div className="line">
         <Button
-          disabled={s.running || invalidPort || invalidLimit}
+          disabled={saving || s.running || invalidPort || invalidLimit}
           variant="default"
           onClick={async () => {
+            setSaving(true);
+            const { port, limit, language } = config;
             if (
               await run(
                 "save",
-                { config, key, proxy, autostart: auto },
+                {
+                  config: { port, limit, language },
+                  key,
+                  proxy,
+                  autostart: auto,
+                },
                 t("Settings saved", "设置已保存"),
               )
             ) {
-              setKey(null);
-              setProxy(null);
+              toggle(null);
+              setKey((value) => (value === key ? null : value));
+              setProxy((value) => (value === proxy ? null : value));
             }
+            setSaving(false);
           }}
         >
           <Save />

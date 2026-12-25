@@ -11,15 +11,35 @@ pub(crate) const MAX_RETRY_AFTER_SECONDS: u64 = 7 * 24 * 60 * 60;
 pub struct Route {
     pub id: String,
     pub token: String,
+    pub identity: Option<String>,
+    /// Fingerprint only. Never pass a refresh token to the bridge.
+    pub refresh_key: Option<String>,
     pub weight: i32,
     pub expires: Option<i64>,
+}
+#[derive(Clone, Hash, Eq, PartialEq)]
+struct ActiveKey {
+    id: String,
+    grant: [u8; 32],
+    identity: Option<String>,
+    refresh_key: Option<String>,
+}
+impl From<&Route> for ActiveKey {
+    fn from(route: &Route) -> Self {
+        Self {
+            id: route.id.clone(),
+            grant: Sha256::digest(&route.token).into(),
+            identity: route.identity.clone(),
+            refresh_key: route.refresh_key.clone(),
+        }
+    }
 }
 #[derive(Default)]
 struct State {
     routes: Vec<Route>,
-    active: HashMap<String, usize>,
+    active: HashMap<ActiveKey, usize>,
     scores: HashMap<String, i64>,
-    cooldown: HashMap<String, HashMap<[u8; 32], Instant>>,
+    cooldown: HashMap<[u8; 32], Instant>,
     rejected: HashMap<[u8; 32], Instant>,
     sticky: HashMap<String, (String, Instant)>,
 }
@@ -34,9 +54,28 @@ impl State {
             .filter(|until| *until > now)
     }
     fn cooldown_until(&self, route: &Route) -> Option<Instant> {
-        let grants = self.cooldown.get(&route.id)?;
+        if self.cooldown.is_empty() {
+            return None;
+        }
+        self.cooldown
+            .get(&<[u8; 32]>::from(Sha256::digest(&route.token)))
+            .copied()
+    }
+    fn active_for(&self, route: &Route) -> usize {
+        if self.active.is_empty() {
+            return 0;
+        }
         let grant: [u8; 32] = Sha256::digest(&route.token).into();
-        grants.get(&grant).copied()
+        self.active
+            .iter()
+            .filter(|(key, _)| {
+                key.id == route.id
+                    || key.grant == grant
+                    || (key.refresh_key.is_some() && key.refresh_key == route.refresh_key)
+                    || (key.identity.is_some() && key.identity == route.identity)
+            })
+            .map(|(_, count)| *count)
+            .sum()
     }
 }
 #[derive(Default, Clone)]
@@ -45,6 +84,7 @@ pub struct Lease {
     pub id: String,
     pub token: String,
     pool: Pool,
+    key: ActiveKey,
 }
 impl Pool {
     pub fn replace(&self, routes: Vec<Route>) {
@@ -57,15 +97,7 @@ impl Pool {
             .retain(|_, (id, _)| routes.iter().any(|r| r.id == *id));
         // Disabled accounts leave the pool. Keep only a fingerprint during cooldown.
         let now = Instant::now();
-        s.cooldown.retain(|id, grants| {
-            let current = routes
-                .iter()
-                .find(|r| r.id == *id)
-                .map(|r| <[u8; 32]>::from(Sha256::digest(&r.token)));
-            grants
-                .retain(|grant, until| *until > now && current.as_ref().is_none_or(|g| g == grant));
-            !grants.is_empty()
-        });
+        s.cooldown.retain(|_, until| *until > now);
         s.routes = routes;
         s.scores.clear();
     }
@@ -82,7 +114,7 @@ impl Pool {
                 (
                     r.id.clone(),
                     (
-                        s.active.get(&r.id).copied().unwrap_or(0),
+                        s.active_for(r),
                         s.cooldown_until(r).max(rejection).map_or(0, |until| {
                             until.saturating_duration_since(now).as_secs_f64().ceil() as u64
                         }),
@@ -131,8 +163,7 @@ impl Pool {
                     return false;
                 }
                 error = 429;
-                !s.cooldown_until(r).is_some_and(|until| until > now)
-                    && s.active.get(&r.id).copied().unwrap_or(0) < limit
+                !s.cooldown_until(r).is_some_and(|until| until > now) && s.active_for(r) < limit
             })
             .cloned()
             .collect();
@@ -168,11 +199,13 @@ impl Pool {
             }
             s.sticky.insert(key.into(), (r.id.clone(), now));
         }
-        *s.active.entry(r.id.clone()).or_default() += 1;
+        let key = ActiveKey::from(r);
+        *s.active.entry(key.clone()).or_default() += 1;
         Ok(Lease {
             id: r.id.clone(),
             token: r.token.clone(),
             pool: self.clone(),
+            key,
         })
     }
 }
@@ -204,30 +237,22 @@ impl Lease {
     // A late response can cool only its own grant. Only reservation changes bindings.
     pub fn cool(&self, seconds: u64) {
         let mut s = self.pool.0.lock().unwrap();
-        if s.routes
-            .iter()
-            .find(|r| r.id == self.id)
-            .is_none_or(|r| r.token == self.token)
-        {
-            let until =
-                Instant::now() + Duration::from_secs(seconds.clamp(1, MAX_RETRY_AFTER_SECONDS));
-            let grant = Sha256::digest(&self.token).into();
-            s.cooldown
-                .entry(self.id.clone())
-                .or_default()
-                .entry(grant)
-                .and_modify(|deadline| *deadline = (*deadline).max(until))
-                .or_insert(until);
-        }
+        let now = Instant::now();
+        let until = now + Duration::from_secs(seconds.clamp(1, MAX_RETRY_AFTER_SECONDS));
+        s.cooldown.retain(|_, deadline| *deadline > now);
+        s.cooldown
+            .entry(Sha256::digest(&self.token).into())
+            .and_modify(|deadline| *deadline = (*deadline).max(until))
+            .or_insert(until);
     }
 }
 impl Drop for Lease {
     fn drop(&mut self) {
         let mut s = self.pool.0.lock().unwrap();
-        if let Some(count) = s.active.get_mut(&self.id) {
+        if let Some(count) = s.active.get_mut(&self.key) {
             *count -= 1;
             if *count == 0 {
-                s.active.remove(&self.id);
+                s.active.remove(&self.key);
             }
         }
     }
@@ -243,6 +268,8 @@ mod tests {
         let routes = ["a", "b"].map(|id| Route {
             id: id.into(),
             token: id.into(),
+            identity: None,
+            refresh_key: None,
             weight: 1,
             expires: None,
         });
@@ -257,6 +284,8 @@ mod tests {
         let route = |id: &str, token: &str| Route {
             id: id.into(),
             token: token.into(),
+            identity: None,
+            refresh_key: None,
             weight: 1,
             expires: None,
         };

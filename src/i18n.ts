@@ -53,6 +53,10 @@ export const errors: Record<string, [string, string]> = {
     "请选择链接并按 Ctrl+C 复制。",
   ],
   oauth_rejected: ["Authorization rejected.", "授权被拒绝。"],
+  rotation_unsaved: [
+    "Renewed credentials are still in memory. Check disk space and file permissions, then try exiting again.",
+    "续期凭据尚未写入磁盘。请检查磁盘空间和文件权限，然后重新退出。",
+  ],
   refresh_failed: ["Refresh failed. Sign in again.", "续期失败，请重新登录。"],
   oauth_network: [
     "Cannot reach OAuth service. Check proxy settings.",

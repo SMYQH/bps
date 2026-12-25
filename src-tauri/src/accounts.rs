@@ -9,11 +9,14 @@ use tokio_util::sync::CancellationToken;
 pub fn edit_account(
     d: State<Desktop>,
     id: String,
-    label: String,
-    enabled: bool,
-    weight: i32,
+    label: Option<String>,
+    enabled: Option<bool>,
+    weight: Option<i32>,
 ) -> Result<()> {
-    d.store.lock().unwrap().edit(&id, &label, enabled, weight)?;
+    d.store
+        .lock()
+        .unwrap()
+        .patch_account(&id, label.as_deref(), enabled, weight)?;
     d.reload()
 }
 #[tauri::command]
@@ -29,8 +32,9 @@ pub async fn export_account(d: State<'_, Desktop>, id: String) -> Result<()> {
 
 #[tauri::command]
 pub fn remove_account(d: State<Desktop>, id: String) -> Result<()> {
-    d.store.lock().unwrap().remove(&id)?;
-    d.reload()
+    let removed = d.store.lock().unwrap().remove(&id);
+    let refreshed = d.reload();
+    removed.and(refreshed)
 }
 
 struct IsolatedWindow(tauri::WebviewWindow);

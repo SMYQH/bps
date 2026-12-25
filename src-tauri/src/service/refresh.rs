@@ -30,6 +30,8 @@ impl Store {
                         weight: a.weight,
                         expires: a.expires,
                         token: a.auth.as_ref()?.token.clone(),
+                        identity: a.auth.as_ref()?.identity.clone(),
+                        refresh_key: a.refresh_key.clone(),
                     })
                 })
                 .collect(),
@@ -38,7 +40,11 @@ impl Store {
     }
 
     fn claim_refresh(&self, id: &str) -> Result<Option<Value>> {
-        let Some(account) = self.accounts()?.into_iter().find(|a| a.id == id && a.due()) else {
+        let Some(account) = self
+            .accounts_for_grant()?
+            .into_iter()
+            .find(|a| a.id == id && a.due())
+        else {
             return Ok(None);
         };
         let grant = read_json(&self.file(id)?)?;
@@ -64,22 +70,28 @@ pub(super) async fn renew(
     let result = exchange(&old).await;
     let store = store.lock().unwrap();
     let key = refresh_key(&old);
-    let saved = result.and_then(|next| {
-        store.save_refresh(id, &old, &next)?;
-        store.snapshot(|routes| pool.replace(routes))?;
-        Ok(next["refresh_token"] != old["refresh_token"])
-    });
-    match saved {
-        Ok(false) | Err("oauth_network") => {
-            store
-                .db
-                .execute("DELETE FROM settings WHERE key=?", [key])
-                .map_err(|_| IO)?;
+    match result {
+        Ok(next) => {
+            if let Err(error) = store.save_refresh(id, &old, &next) {
+                // Never replay an exchange whose result could not be published.
+                store.set(&key, "failed")?;
+                return Err(error);
+            }
+            store.snapshot(|routes| pool.replace(routes))?;
+            Ok(())
         }
-        Ok(true) => store.set(&key, "rotated")?,
-        Err(_) => store.set(&key, "failed")?,
+        Err(error) => {
+            if error == "oauth_network" {
+                store
+                    .db
+                    .execute("DELETE FROM settings WHERE key=?", [key])
+                    .map_err(|_| IO)?;
+            } else {
+                store.set(&key, "failed")?;
+            }
+            Err(error)
+        }
     }
-    saved.map(|_| ())
 }
 
 pub(super) async fn run(
@@ -176,6 +188,25 @@ mod tests {
         assert_eq!(d.pool.reserve(None, &[], 1).unwrap().token, "rotated");
     }
 
+    #[test]
+    fn locked_grant_blocks_import_and_refresh_claim() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (_dir, d, id) = fixture();
+        let mut store = d.store.lock().unwrap();
+        let grant = json!({"access_token":"second"});
+        let other = store.add(grant.clone(), None).unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(store.file(&other).unwrap())
+            .unwrap();
+        assert_eq!(store.duplicate(&grant), Err(IO));
+        assert_eq!(store.claim_refresh(&id), Err(IO));
+        assert_eq!(store.accounts().unwrap().len(), 2);
+        drop(lock);
+        assert_eq!(store.duplicate(&grant), Ok(Some(other)));
+        assert!(store.claim_refresh(&id).unwrap().is_some());
+    }
     #[tokio::test]
     async fn different_access_tokens_cannot_spend_the_same_refresh_token() {
         let (_dir, d, id) = fixture();
@@ -277,6 +308,141 @@ mod tests {
             d.store.lock().unwrap().accounts().unwrap()[0].refresh,
             "auto"
         );
+    }
+
+    #[tokio::test]
+    async fn rotation_recovers_after_lock_without_repeating_exchange() {
+        use std::os::windows::fs::OpenOptionsExt;
+        for lock_target in [false, true] {
+            let (dir, d, id) = fixture();
+            let other = d
+                .store
+                .lock()
+                .unwrap()
+                .add(json!({"access_token":"other"}), None)
+                .unwrap();
+            let file = d
+                .store
+                .lock()
+                .unwrap()
+                .file(if lock_target { &id } else { &other })
+                .unwrap();
+            let mut lock = None;
+            let mut next = grant("rotated");
+            next["expires_at"] = json!(Utc::now().timestamp() + 3600);
+            let export_dir = tempfile::tempdir().unwrap();
+            let dest = export_dir.path().join("oauth.json");
+            let _ = renew(&d.store, &d.pool, &id, async |_| {
+                assert!(d.store.lock().unwrap().export_account(&id, &dest).is_err());
+                assert!(!dest.exists());
+                lock = Some(
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(0)
+                        .open(file)
+                        .unwrap(),
+                );
+                Ok(next.clone())
+            })
+            .await;
+            assert!(d.store.lock().unwrap().export_account(&id, &dest).is_err());
+            assert!(!dest.exists());
+            drop(d);
+            drop(lock);
+            let store = Store::open(dir.path().into()).unwrap();
+            let d = Desktop::new(store, true).unwrap();
+            renew(&d.store, &d.pool, &id, async |_| panic!("replayed"))
+                .await
+                .unwrap();
+            let store = d.store.lock().unwrap();
+            assert_eq!(read_json(&store.file(&id).unwrap()).unwrap(), next);
+            store.export_account(&id, &dest).unwrap();
+            assert_eq!(read_json(&dest).unwrap(), next);
+            assert_eq!(store.accounts().unwrap()[0].refresh, "auto");
+            assert_eq!(
+                store.get(&refresh_key(&grant("old"))).unwrap().as_deref(),
+                Some("rotated")
+            );
+        }
+    }
+    #[tokio::test]
+    async fn rotation_survives_database_lock_after_exchange() {
+        let (dir, d, id) = fixture();
+        d.store
+            .lock()
+            .unwrap()
+            .db
+            .busy_timeout(Duration::ZERO)
+            .unwrap();
+        let lock = rusqlite::Connection::open(dir.path().join("smarter-gpt.db")).unwrap();
+        let mut next = grant("rotated");
+        next["expires_at"] = json!(Utc::now().timestamp() + 3600);
+        let result = renew(&d.store, &d.pool, &id, async |_| {
+            lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
+            Ok(next.clone())
+        })
+        .await;
+        assert_eq!(result, Err(IO));
+        assert_eq!(d.stop(false).await, Err("rotation_unsaved"));
+        lock.execute_batch("ROLLBACK").unwrap();
+        d.stop(false).await.unwrap();
+        drop(d);
+        let store = Store::open(dir.path().into()).unwrap();
+        assert_eq!(store.accounts().unwrap()[0].refresh, "auto");
+        assert_eq!(read_json(&store.file(&id).unwrap()).unwrap(), next);
+    }
+
+    #[tokio::test]
+    async fn exit_retries_staging_even_when_already_stopped() {
+        let (dir, d, id) = fixture();
+        let file = d.store.lock().unwrap().file(&id).unwrap();
+        let blocked = file.with_extension("renewing");
+        let mut next = grant("rotated");
+        next["expires_at"] = json!(Utc::now().timestamp() + 3600);
+        let result = renew(&d.store, &d.pool, &id, async |_| {
+            std::fs::create_dir(&blocked).unwrap();
+            Ok(next.clone())
+        })
+        .await;
+        assert_eq!(result, Err(IO));
+        assert_eq!(d.stop(false).await, Err("rotation_unsaved"));
+        std::fs::remove_dir(&blocked).unwrap();
+        d.stop(false).await.unwrap();
+        drop(d);
+        let store = Store::open(dir.path().into()).unwrap();
+        assert_eq!(store.accounts().unwrap()[0].refresh, "auto");
+        assert_eq!(read_json(&file).unwrap(), next);
+    }
+
+    #[tokio::test]
+    async fn staging_failure_retries_without_exchange() {
+        let (_dir, d, id) = fixture();
+        let file = d.store.lock().unwrap().file(&id).unwrap();
+        let blocked = file.with_extension("renewing");
+        let mut next = grant("rotated");
+        next["expires_at"] = json!(Utc::now().timestamp() + 3600);
+        let result = renew(&d.store, &d.pool, &id, async |_| {
+            std::fs::create_dir(&blocked).unwrap();
+            Ok(next.clone())
+        })
+        .await;
+        assert_eq!(result, Err(IO));
+        let key = refresh_key(&grant("old"));
+        assert_eq!(
+            d.store.lock().unwrap().get(&key).unwrap().as_deref(),
+            Some("failed")
+        );
+        std::fs::remove_dir(&blocked).unwrap();
+        d.reload().unwrap();
+        renew(&d.store, &d.pool, &id, async |_| panic!("replayed"))
+            .await
+            .unwrap();
+        assert_eq!(read_json(&file).unwrap(), next);
+        assert_eq!(
+            d.store.lock().unwrap().get(&key).unwrap().as_deref(),
+            Some("rotated")
+        );
+        assert_eq!(d.pool.reserve(None, &[], 1).unwrap().token, "rotated");
     }
 
     #[tokio::test]

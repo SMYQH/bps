@@ -316,7 +316,7 @@ test("disabling an account ignores incomplete drafts", async ({ page }) => {
   await page.getByLabel("Weight").first().fill("");
   await page.getByLabel("Enabled").first().uncheck();
   expect(await calls(page, "edit_account")).toEqual([
-    { id: "abc123", label: "Research", weight: 3, enabled: false },
+    { id: "abc123", enabled: false },
   ]);
 });
 test("expired success details still show retry errors", async ({ page }) => {
@@ -333,7 +333,7 @@ test("account weight editing preserves other fields", async ({ page }) => {
   await page.getByLabel("Weight").first().fill("8");
   await button(page, "Save").first().click();
   expect(await calls(page, "edit_account")).toEqual([
-    { id: "abc123", label: "Research", enabled: true, weight: 8 },
+    { id: "abc123", label: "Research", weight: 8 },
   ]);
 });
 test("log navigation stays stable while new requests finish", async ({
@@ -451,6 +451,7 @@ test("removing the selected model resets the test target", async ({ page }) => {
   await expect(page.getByText("Hello world", { exact: true })).toBeVisible();
   expect(await calls(page, "playground")).toEqual([
     {
+      attempt: expect.any(String),
       model: "gpt-6.2-astra",
       prompt: "Hello",
       session: expect.any(String),
@@ -768,3 +769,188 @@ test("dashboard coalesces completions into a single metrics refresh", async ({
     .poll(async () => (await calls(page, "metrics")).length)
     .toBe(before + 1);
 });
+
+for (const width of [840, 1150]) {
+  test(
+    "settings preserve concurrent model saves and secret edits at " + width,
+    async ({ page }) => {
+      await page.setViewportSize({ width, height: width === 840 ? 580 : 770 });
+      await desktop(page, {
+        machineAutostart: true,
+        settingsRecoveryPending: true,
+      });
+      await page.evaluate(() => {
+        const win = window as any;
+        const api = win.__TAURI_INTERNALS__;
+        const invoke = api.invoke;
+        api.invoke = async (name: string, args: unknown) => {
+          if (name === "save_models" || name === "save")
+            await new Promise((resolve) => {
+              win.resumeSave = resolve;
+            });
+          return invoke(name, args);
+        };
+      });
+      await openPage(page, "Models");
+      await page.getByLabel("Research").first().check();
+      await button(page, "Save models").click();
+      await page.waitForFunction(() => !!(window as any).resumeSave);
+      await openPage(page, "Settings");
+      await expect(page.getByText(/Settings cleanup is pending/)).toBeVisible();
+      await expect(page.getByText(/system-wide startup entry/)).toBeVisible();
+      await page.evaluate(() => {
+        (window as any).resumeSave();
+        delete (window as any).resumeSave;
+      });
+      await expect(page.getByRole("status")).toContainText("Saved");
+      const key = page.getByLabel("Local API key", { exact: true });
+      await key.fill("first");
+      await button(page, "Save settings").click();
+      await page.waitForFunction(() => !!(window as any).resumeSave);
+      await key.fill("second");
+      await page.evaluate(() => (window as any).resumeSave());
+      await expect(page.getByRole("status")).toContainText("Settings saved");
+      await expect(key).toHaveValue("second");
+      expect((await calls(page, "save"))[0].config).not.toHaveProperty(
+        "models",
+      );
+      await openPage(page, "Models");
+      await expect(page.getByLabel("Research").first()).toBeChecked();
+    },
+  );
+  test("draining requests can be aborted at " + width, async ({ page }) => {
+    await page.setViewportSize({ width, height: width === 840 ? 580 : 770 });
+    await desktop(page, { running: true, active: 1 });
+    await page.evaluate(() => {
+      const api = (window as any).__TAURI_INTERNALS__;
+      const invoke = api.invoke;
+      let release: () => void;
+      api.invoke = async (name: string, args: any) => {
+        if (name === "stop_bridge")
+          await new Promise<void>((resolve) => {
+            release = resolve;
+          });
+        if (name === "drain_status") {
+          if (args.abort) release();
+          return !args.abort;
+        }
+        const result = await invoke(name, args);
+        if (name === "get_status") result.active = 0;
+        return result;
+      };
+    });
+    await button(page, "Stop proxy").click();
+    await page.evaluate(() =>
+      document.dispatchEvent(new Event("visibilitychange")),
+    );
+    await expect(page.getByRole("alertdialog")).toContainText(
+      "Continue to stop",
+    );
+    await button(page, "Continue").click();
+    await page.keyboard.press("Escape");
+    await button(page, "Abort requests and continue").click();
+    await expect(button(page, "Start proxy")).toBeVisible();
+  });
+}
+
+test("returning mid-save preserves the active draft on either page", async ({
+  page,
+}) => {
+  await desktop(page, { otherAutostart: "old.exe" });
+  await page.evaluate(() => {
+    const win = window as any;
+    const api = win.__TAURI_INTERNALS__;
+    const invoke = api.invoke;
+    api.invoke = async (name: string, args: any) => {
+      if (name === "save_models" || name === "save")
+        await new Promise((resolve) => {
+          win.resume = resolve;
+        });
+      return invoke(name, args);
+    };
+  });
+  for (const name of ["Models", "Settings"]) {
+    await openPage(page, name);
+    const models = name === "Models";
+    const port = page.getByLabel("Port", { exact: true });
+    const selection = page.getByLabel("Research").first();
+    if (models) await selection.check();
+    else await port.fill("9001");
+    const save = button(page, models ? "Save models" : "Save settings");
+    await save.click();
+    await page.waitForFunction(() => !!(window as any).resume);
+    await openPage(page, "Dashboard");
+    await openPage(page, name);
+    await expect(save).toBeDisabled();
+    await page.evaluate(() => {
+      (window as any).resume();
+      delete (window as any).resume;
+    });
+    await expect(save).toBeEnabled();
+    if (models) await expect(selection).toBeChecked();
+    else await expect(port).toHaveValue("9001");
+  }
+  await expect(page.getByText("old.exe")).toBeVisible();
+  page.once("dialog", (d) => d.accept());
+  await button(page, "Remove old startup entry").click();
+  await expect(page.getByText("old.exe")).toHaveCount(0);
+  expect(await calls(page, "remove_other_startup")).toEqual([
+    { expected: "old.exe" },
+  ]);
+});
+
+test("new drafts survive navigation after a background save", async ({
+  page,
+}) => {
+  await desktop(page, { autostart: true });
+  await page.evaluate(() => {
+    const win = window as any;
+    const api = win.__TAURI_INTERNALS__;
+    const invoke = api.invoke;
+    api.invoke = async (name: string, args: any) => {
+      if (name === "save" || name === "save_models")
+        await new Promise((resolve) => {
+          win.resume = resolve;
+        });
+      return invoke(name, args);
+    };
+  });
+  for (const models of [false, true]) {
+    const name = models ? "Models" : "Settings";
+    await openPage(page, name);
+    const field = page.getByLabel(models ? "Default model" : "Port", {
+      exact: true,
+    });
+    const value = models ? "new-model" : "9002";
+    await field.fill(models ? "old-model" : "9001");
+    await button(page, models ? "Save models" : "Save settings").click();
+    await page.waitForFunction(() => !!(window as any).resume);
+    await field.fill(value);
+    await openPage(page, "Dashboard");
+    await page.evaluate(() => {
+      (window as any).resume();
+      delete (window as any).resume;
+    });
+    await expect(page.getByRole("status")).toHaveText(
+      models ? "Saved" : "Settings saved",
+    );
+    await openPage(page, name);
+    await expect(field).toHaveValue(value);
+  }
+  expect((await calls(page, "save"))[0].autostart).toBeNull();
+});
+
+for (const language of ["en", "zh"]) {
+  test("unsaved credential notice " + language, async ({ page }) => {
+    await page.setViewportSize({ width: 840, height: 580 });
+    await desktop(page, { language });
+    await page.evaluate(() =>
+      (window as any).emit("notice", "rotation_unsaved"),
+    );
+    const message = page.getByRole("status");
+    await expect(message).toContainText(
+      language === "zh" ? "磁盘空间" : "disk space",
+    );
+    await expect(message).toBeInViewport();
+  });
+}

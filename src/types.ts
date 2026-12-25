@@ -29,6 +29,9 @@ export type Status = {
   mode: string;
   version: string;
   autostart: boolean;
+  settingsRecoveryPending: boolean;
+  machineAutostart: boolean;
+  otherAutostart: string | null;
   backup: boolean;
   dir: string;
   status: Record<string, [number, number, boolean]>;

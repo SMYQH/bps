@@ -25,7 +25,8 @@ export function cacheRate(cached: number | null, input: number | null) {
 }
 export function total(values: (number | null)[]) {
   const known = values.filter((v): v is number => v != null);
-  return known.length ? known.reduce((a, b) => a + b, 0) : null;
+  const sum = known.reduce((a, b) => a + b, 0);
+  return known.length && Number.isSafeInteger(sum) ? sum : null;
 }
 export type Minute = [number, number, number];
 export function buckets(

@@ -101,8 +101,13 @@ fn main() {
                                 return;
                             }
                             if quit {
-                                let _ = d.stop(false).await;
-                                app.exit(0);
+                                match d.stop(false).await {
+                                    Ok(()) => app.exit(0),
+                                    Err(e) => {
+                                        show(&app);
+                                        let _ = app.emit_to("main", "notice", e);
+                                    }
+                                }
                                 return;
                             }
                             let running = d.service.lock().await.running();
@@ -138,6 +143,9 @@ fn main() {
             get_status,
             start_bridge,
             stop_bridge,
+            drain_status,
+            save_models,
+            remove_other_startup,
             save,
             metrics,
             success_detail,

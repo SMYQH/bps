@@ -61,9 +61,12 @@ export async function desktop(page: Page, options: Scenario = {}) {
       sent: null,
       backup: true,
       portable: true,
-      version: "0.2.1",
+      version: "0.2.2",
       dir: "C:/Users/Developer/Documents/Smarter GPT/data",
       autostart: false,
+      settingsRecoveryPending: false,
+      machineAutostart: false,
+      otherAutostart: null,
       status: { abc123: [0, 0, false] },
       config: {
         language,
@@ -268,9 +271,18 @@ export async function desktop(page: Page, options: Scenario = {}) {
             case "remove_account":
               s.accounts = s.accounts.filter((a) => a.id !== args.id);
               return;
+            case "remove_other_startup":
+              if (args.expected !== s.otherAutostart) throw "stale";
+              s.otherAutostart = null;
+              return;
+            case "drain_status":
+              return false;
+            case "save_models":
+              s.config.models = args.models;
+              return;
             case "save":
-              s.config = args.config;
-              s.autostart = args.autostart;
+              Object.assign(s.config, args.config);
+              if (args.autostart != null) s.autostart = args.autostart;
               if (args.key != null) s.key = !!args.key;
               if (args.proxy != null) {
                 s.proxy = !!args.proxy;

@@ -41,6 +41,10 @@ try {
     $file = Get-Item "target/release/bundle/nsis/Smarter GPT_$($version)_x64-setup.exe"
     Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $dest $setup)
     Copy-Item -LiteralPath 'target/release/smarter-gpt.exe' -Destination (Join-Path $stage 'Smarter GPT.exe')
+    foreach ($binary in @((Join-Path $dest $setup), (Join-Path $stage 'Smarter GPT.exe'))) {
+        $actual = (Get-Item -LiteralPath $binary).VersionInfo.ProductVersion
+        if ($actual -cne $version) { throw "Expected version $version, found '$actual' in $binary" }
+    }
     Set-Content -Path (Join-Path $stage 'portable.flag') -Value $version
     $files = @((Join-Path $stage 'Smarter GPT.exe'), (Join-Path $stage 'portable.flag'))
     if (Test-Path 'target/release/WebView2Loader.dll') {
@@ -49,13 +53,16 @@ try {
     Compress-Archive -LiteralPath $files -DestinationPath (Join-Path $dest $portable) -Force
     if ($signed) {
         $sig = Get-Item "$($file.FullName).sig"
-        Copy-Item -LiteralPath $sig.FullName -Destination (Join-Path $dest "$setup.sig")
+        $stagedSignature = Join-Path $dest "$setup.sig"
+        Copy-Item -LiteralPath $sig.FullName -Destination $stagedSignature
+        cargo run --locked --quiet -p smarter-gpt --example verify_update -- (Join-Path $dest $setup) $stagedSignature
+        if ($LASTEXITCODE) { throw 'Invalid installer signature' }
         @{
             version = $version
             pub_date = [DateTime]::UtcNow.ToString('o')
             platforms = @{
                 'windows-x86_64' = @{
-                    signature = (Get-Content -LiteralPath $sig.FullName -Raw).Trim()
+                    signature = (Get-Content -LiteralPath $stagedSignature -Raw).Trim()
                     url = "https://github.com/SMYQH/bps/releases/download/v$version/$setup"
                 }
             }
@@ -72,9 +79,23 @@ try {
             throw "Unexpected package entry: $($entry.Name)"
         }
     }
-    foreach ($entry in $old) { Remove-Item -LiteralPath $entry.FullName }
-    foreach ($entry in Get-ChildItem -LiteralPath $dest.FullName) {
-        Move-Item -LiteralPath $entry.FullName -Destination $out.FullName
+    # Keep the complete previous directory outside staging until publication succeeds.
+    $backup = Join-Path $target "previous-release-$([guid]::NewGuid())"
+    [IO.Directory]::Move($out.FullName, $backup)
+    try {
+        [IO.Directory]::Move($dest.FullName, $out.FullName)
+    } catch {
+        try { [IO.Directory]::Move($backup, $out.FullName) }
+        catch { throw "Publication and rollback failed. Previous release retained at $backup" }
+        throw
+    }
+    try {
+        foreach ($entry in $old) {
+            [IO.File]::Delete((Join-Path $backup $entry.Name))
+        }
+        [IO.Directory]::Delete($backup)
+    } catch {
+        Write-Warning "Published successfully. Previous files still in use at $backup"
     }
     Get-ChildItem -LiteralPath $out.FullName | Select-Object Name,Length
 } finally {

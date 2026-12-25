@@ -52,6 +52,7 @@ type Metrics = {
   today: [number, number, number];
   minutes: Minute[];
   groups: Group[];
+  totals?: Group | null;
 };
 const empty: Metrics = {
   rows: [],
@@ -582,6 +583,7 @@ export function History(props: PageProps & { usage: boolean }) {
   const {
     rows,
     groups,
+    totals: checkedTotals,
     more,
     snapshot: boundary,
     since,
@@ -597,17 +599,20 @@ export function History(props: PageProps & { usage: boolean }) {
     if (by === "day") return new Date(key + "T00:00:00").toLocaleDateString();
     return key;
   }
-  const totals: Group = [
-    t("Total", "合计"),
-    groups.reduce((n, g) => n + g[1], 0),
-    total(groups.map((g) => g[2])),
-    total(groups.map((g) => g[3])),
-    groups.reduce((n, g) => n + g[4], 0),
-    total(groups.map((g) => g[5])),
-    groups.reduce((n, g) => n + g[6], 0),
-    total(groups.map((g) => g[7])),
-    total(groups.map((g) => g[8])),
-  ];
+  const totals: Group = checkedTotals
+    ? [...checkedTotals]
+    : [
+        t("Total", "合计"),
+        groups.reduce((n, g) => n + g[1], 0),
+        total(groups.map((g) => g[2])),
+        total(groups.map((g) => g[3])),
+        groups.reduce((n, g) => n + g[4], 0),
+        total(groups.map((g) => g[5])),
+        groups.reduce((n, g) => n + g[6], 0),
+        total(groups.map((g) => g[7])),
+        total(groups.map((g) => g[8])),
+      ];
+  totals[0] = t("Total", "合计");
   const grouping = [
     t("Model", "模型"),
     t("Account", "账号"),

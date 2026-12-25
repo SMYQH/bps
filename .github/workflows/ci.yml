@@ -34,6 +34,8 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: pwsh -File scripts/package-windows.ps1
       - run: pwsh -File tests/release.ps1
+        env:
+          SMARTER_GPT_UPDATE_PUBKEY: ${{ vars.SMARTER_GPT_UPDATE_PUBKEY }}
       - uses: actions/upload-artifact@v4
         with:
           name: Smarter-GPT-x64

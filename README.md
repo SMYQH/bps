@@ -48,7 +48,7 @@ cargo test -p bridge --test responses installed_codex_roundtrip -- --ignored
 
 两个本地测试都将凭据导入临时数据目录，重新打开存储，启动桌面代理，使用默认模型进行一次真实生成，检查响应和请求日志，然后停止代理。每次运行都会消耗账户用量。正常测试运行会跳过两者。即使使用 `--ignored`，当设置 `CI` 或 `GITHUB_ACTIONS` 时，两者都会在读取凭据前退出。
 
-对于仓库根目录现有的 BPS `oauth.json`，运行以下测试。文件缺失时跳过。如果到期需要续期，它使用桌面交换并将续期后的授权原子写回 `oauth.json`。使用没有其他实例刷新的专用授权。
+对于仓库根目录现有的 BPS `oauth.json`，运行以下测试。文件缺失时跳过。如果到期需要续期，它使用桌面交换并将续期后的授权原子写回 `oauth.json`。使用没有其他实例刷新的专用授权。若写回时文件被占用，新凭据保存在同目录的 `oauth.json.renewing`。解除占用后重跑测试会先恢复凭据。请妥善保护两个文件，切勿提交。
 
 ```powershell
 cargo test -p smarter-gpt --locked local_oauth_roundtrip -- --ignored --nocapture

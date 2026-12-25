@@ -36,6 +36,7 @@ pub struct Metrics {
     today: (i64, i64, i64),
     minutes: Vec<(i64, i64, i64)>,
     groups: Vec<UsageGroup>,
+    totals: Option<UsageGroup>,
 }
 
 impl Store {
@@ -53,7 +54,7 @@ impl Store {
             "FROM requests r WHERE r.at >= ?1"
         } else {
             "FROM requests r LEFT JOIN accounts a ON a.id=r.account WHERE r.at >= ?1 AND
-             instr(lower(coalesce(a.label,substr(r.account,1,6)) || ' ' || r.outcome || ' ' || r.model || ' ' || r.id ||
+             instr(lower(coalesce(a.label,'') || ' ' || r.account || ' ' || r.outcome || ' ' || r.model || ' ' || r.id ||
              CASE WHEN r.test THEN ' test' ELSE '' END),lower(?2)) > 0"
         };
         let mut args: Vec<&dyn rusqlite::ToSql> = vec![&since];
@@ -70,6 +71,10 @@ impl Store {
         if !group.is_empty() {
             // Standard text rates in cents per million tokens (input, cached, output).
             // Apply the long-context rates per request before combining models or days.
+            // SQLite total avoids integer overflow. Only return exact JavaScript integers.
+            let total = |value: &str| {
+                format!("CASE WHEN count({value})>0 AND total({value}) <= 9007199254740991 THEN CAST(total({value}) AS INTEGER) END")
+            };
             let mut stmt = self
                 .db
                 .prepare(&format!(
@@ -85,10 +90,14 @@ impl Store {
                         END AS cost
                         FROM (SELECT r.* {filter}) r LEFT JOIN rates USING(model)
                     )
-                    SELECT {group}, count(*), sum(r.input), sum(r.output),
-                        sum(r.input IS NULL OR r.output IS NULL), sum(r.cost), count(r.cost),
-                        sum(r.cached_input), sum(CASE WHEN r.cached_input IS NOT NULL THEN r.input END)
-                    FROM priced r GROUP BY 1 ORDER BY max(r.at) DESC"
+                    SELECT CASE WHEN grand THEN '' ELSE {group} END, count(*), {input}, {output},
+                        sum(r.input IS NULL OR r.output IS NULL), {cost},
+                        count(r.cost),
+                        {cached}, {eligible}
+                    FROM priced r CROSS JOIN (SELECT 0 AS grand UNION ALL SELECT 1)
+                    GROUP BY grand,1 ORDER BY grand, max(r.at) DESC",
+                    input=total("r.input"),output=total("r.output"),cost=total("r.cost"),
+                    cached=total("r.cached_input"),eligible=total("CASE WHEN r.cached_input IS NOT NULL THEN r.input END")
                 ))
                 .map_err(|_| IO)?;
             result.groups = stmt
@@ -108,6 +117,8 @@ impl Store {
                 .map_err(|_| IO)?
                 .collect::<rusqlite::Result<_>>()
                 .map_err(|_| IO)?;
+            // Compute the grand total before replacing unsafe group totals with null.
+            result.totals = result.groups.pop();
             return Ok(result);
         }
         let limit = if dashboard { 5 } else { 101 };
@@ -266,6 +277,61 @@ mod tests {
         }
     }
     #[test]
+    fn cost_overflow_is_independent_of_grouping() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path().into()).unwrap();
+        s.db.execute(
+            "WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<600)
+            INSERT INTO requests(id,at,account,model,outcome,ms,input,cached_input,output,test)
+            SELECT i,?,i%2,'gpt-6.2-astra','ok',1,2147483647,0,2147483647,0 FROM ids",
+            [chrono::Utc::now().timestamp_millis()],
+        )
+        .unwrap();
+        for view in ["account", "model", "day"] {
+            let metrics = s
+                .metrics(&Query {
+                    view: view.into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            if view == "account" {
+                assert!(metrics.groups.iter().all(|g| g.5.is_some()));
+            }
+            let totals = metrics.totals.unwrap();
+            assert_eq!((totals.5, totals.6), (None, 600));
+        }
+    }
+    #[test]
+    fn oversized_usage_does_not_break_totals() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path().into()).unwrap();
+        let q = Query {
+            view: "model".into(),
+            ..Default::default()
+        };
+        for (id, output) in [("bad", i64::MAX), ("good", 1)] {
+            s.record(&Summary {
+                id: id.into(),
+                at: chrono::Utc::now().timestamp_millis(),
+                model: "gpt-6.2-sol".into(),
+                input: Some(10),
+                cached_input: Some(0),
+                output: Some(output),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        let check = |s: &Store| {
+            let g = s.metrics(&q).unwrap().groups.remove(0);
+            assert_eq!((g.3, g.4, g.5, g.6), (Some(1), 1, Some(3000), 1));
+        };
+        check(&s);
+        s.db.execute("UPDATE requests SET output=? WHERE id='bad'", [i64::MAX])
+            .unwrap();
+        drop(s);
+        check(&Store::open(dir.path().into()).unwrap());
+    }
+    #[test]
     fn estimates_apply_model_and_context_rates_before_grouping() {
         let dir = tempfile::tempdir().unwrap();
         let s = Store::open(dir.path().into()).unwrap();
@@ -382,9 +448,15 @@ mod tests {
             s.metrics(&q).unwrap().groups,
             vec![(id.clone(), 1, None, Some(0), 1, None, 0, None, None)]
         );
+        for len in [6, 8, id.len()] {
+            q.search = id[..len].to_owned();
+            assert_eq!(s.metrics(&q).unwrap().groups.len(), 1);
+        }
         q.search = "Team%50".into();
         assert!(s.metrics(&q).unwrap().groups.is_empty());
         s.remove(&id).unwrap();
+        q.search = id.clone();
+        assert_eq!(s.metrics(&q).unwrap().groups.len(), 1);
         q.search = id[..6].to_string();
         assert_eq!(s.metrics(&q).unwrap().groups.len(), 1);
         q.since = at + 1;

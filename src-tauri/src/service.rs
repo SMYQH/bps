@@ -15,7 +15,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 mod logs;
 mod refresh;
-mod startup;
+pub(crate) mod startup;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -116,10 +116,12 @@ impl Store {
                     s.outcome,
                     s.ms,
                     s.first_ms,
-                    s.input,
-                    s.output,
+                    bridge::valid_usage(s.input),
+                    bridge::valid_usage(s.output),
                     s.test,
                     s.cached_input
+                        .filter(|&n| n >= 0
+                            && bridge::valid_usage(s.input).is_some_and(|input| n <= input))
                 ],
             )
             .map_err(|_| IO)?;
@@ -208,7 +210,8 @@ pub struct Desktop {
     pub service: tokio::sync::Mutex<Service>,
     pub portable: bool,
     pub capture: bridge::TestCapture,
-    pub testing: Mutex<Option<CancellationToken>>,
+    pub testing: Mutex<playground::Tests>,
+    draining: Mutex<Option<CancellationToken>>,
     pub login: Mutex<Option<accounts::Login>>,
     pub pending: Mutex<Option<(Value, String)>>,
 }
@@ -227,7 +230,8 @@ impl Desktop {
             service: Default::default(),
             portable,
             capture: Default::default(),
-            testing: Mutex::new(None),
+            testing: Default::default(),
+            draining: Mutex::new(None),
             login: Mutex::new(None),
             pending: Mutex::new(None),
         };
@@ -314,9 +318,19 @@ impl Desktop {
         });
         Ok(())
     }
+    fn abort_drain(&self) {
+        if let Some(token) = self.draining.lock().unwrap().as_ref() {
+            token.cancel();
+        }
+    }
     pub async fn stop(&self, force: bool) -> Result<()> {
+        // A second caller must be able to interrupt a drain before taking the service lock.
+        if force {
+            self.abort_drain();
+        }
         let mut service = self.service.lock().await;
         if let Some(server) = service.server.take() {
+            *self.draining.lock().unwrap() = Some(server.cancel.clone());
             server.stop.cancel();
             if force {
                 server.cancel.cancel();
@@ -331,7 +345,7 @@ impl Desktop {
                 {
                     break;
                 }
-                if force || self.pool.active() == 0 {
+                if server.cancel.is_cancelled() || self.pool.active() == 0 {
                     server.cancel.cancel();
                     task.abort();
                     let _ = task.await;
@@ -339,13 +353,15 @@ impl Desktop {
                 }
             }
             server.cancel.cancel();
+            *self.draining.lock().unwrap() = None;
             // Let an in-flight exchange persist its rotated token before exit.
             if let Some(renewal) = server.renewal {
                 let _ = renewal.await;
             }
-            self.logs.flush().await?;
         }
-        Ok(())
+        let rotations = self.store.lock().unwrap().flush_rotations();
+        let logs = self.logs.flush().await;
+        rotations.and(logs)
     }
 }
 
@@ -355,6 +371,7 @@ pub async fn get_status(app: tauri::AppHandle, d: State<'_, Desktop>) -> Result<
     let store = d.store.lock().unwrap();
     let secrets = store.secrets()?;
     let accounts = store.snapshot(|routes| d.pool.replace(routes))?;
+    let startup = Startup::read(d.portable).ok();
     Ok(json!({
         "running": running,
         "active": d.pool.active(),
@@ -365,7 +382,10 @@ pub async fn get_status(app: tauri::AppHandle, d: State<'_, Desktop>) -> Result<
         "key": !secrets.key.is_empty(),
         "proxy": !secrets.proxy.is_empty(),
         "defaultProxy": secrets.proxy == storage::DEFAULT_PROXY,
-        "autostart": Startup::read(d.portable).is_ok_and(|v| v.enabled()),
+        "autostart": startup.as_ref().is_some_and(Startup::enabled),
+        "otherAutostart":startup.as_ref().and_then(Startup::other_command),
+        "settingsRecoveryPending":store.settings_recovery_pending(),
+        "machineAutostart":startup.is_some_and(|v|v.machine_registered),
         "cc": integrations::detected(),
         "mode": store.get("mode")?.unwrap_or_else(||"direct".into()),
         "sent": store.get("sent")?,
@@ -387,19 +407,63 @@ pub async fn stop_bridge(d: State<'_, Desktop>, force: bool) -> Result<()> {
     d.stop(force).await
 }
 #[tauri::command]
+pub fn drain_status(d: State<Desktop>, abort: bool) -> bool {
+    if abort {
+        d.abort_drain();
+    }
+    d.draining
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|token| !token.is_cancelled())
+}
+
+#[tauri::command]
+pub fn remove_other_startup(d: State<Desktop>, expected: String) -> Result<()> {
+    let _store = d.store.lock().unwrap();
+    Startup::read(d.portable)?.remove_other(&expected)
+}
+
+#[tauri::command]
+pub async fn save_models(d: State<'_, Desktop>, models: Vec<Model>) -> Result<()> {
+    let service = d.service.lock().await;
+    if service.running() {
+        return Err("stop_first");
+    }
+    let store = d.store.lock().unwrap();
+    let mut current = store.config()?;
+    current.models = models;
+    current.validate()?;
+    store.set("config", &serde_json::to_string(&current).map_err(|_| IO)?)
+}
+
+#[derive(Deserialize)]
+pub struct GeneralSettings {
+    port: u16,
+    limit: usize,
+    language: String,
+}
+
+#[tauri::command]
 pub async fn save(
     d: State<'_, Desktop>,
-    config: Config,
+    config: GeneralSettings,
     key: Option<String>,
     proxy: Option<String>,
-    autostart: bool,
+    autostart: Option<bool>,
 ) -> Result<()> {
     let service = d.service.lock().await;
     if service.running() {
         return Err("stop_first");
     }
-    config.validate()?;
     let store = d.store.lock().unwrap();
+    let config = Config {
+        port: config.port,
+        limit: config.limit,
+        language: config.language,
+        ..store.config()?
+    };
+    config.validate()?;
     let mut secrets = store.secrets()?;
     if let Some(key) = key {
         if key.len() > 512 || !key.bytes().all(|c| c.is_ascii_graphic()) {
@@ -411,13 +475,15 @@ pub async fn save(
         bridge::client(&proxy)?;
         secrets.proxy = proxy;
     }
-    let auto = Startup::read(d.portable)?;
     let config = serde_json::to_string(&config).map_err(|_| IO)?;
     store.save_settings(
         &secrets,
         &config,
-        || auto.apply(autostart),
-        || auto.restore(autostart),
+        |id| match autostart {
+            Some(enabled) => Startup::read(d.portable)?.apply(enabled, id),
+            None => Ok(()),
+        },
+        startup::finish,
     )
 }
 #[tauri::command]
@@ -437,10 +503,8 @@ pub async fn clear_logs(d: State<'_, Desktop>) -> Result<()> {
     d.logs.clear().await
 }
 #[tauri::command]
-pub fn cancel_test(d: State<Desktop>) {
-    if let Some(t) = d.testing.lock().unwrap().as_ref() {
-        t.cancel()
-    }
+pub fn cancel_test(d: State<Desktop>, attempt: String) {
+    d.testing.lock().unwrap().cancel(attempt)
 }
 
 #[cfg(test)]
@@ -615,6 +679,37 @@ mod tests {
         };
         let (result, ()) = tokio::join!(d.stop(false), check);
         result.unwrap();
+    }
+    #[tokio::test]
+    async fn force_can_interrupt_a_graceful_drain() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().into()).unwrap();
+        store.add(json!({"access_token":"active"}), None).unwrap();
+        let d = Desktop::new(store, true).unwrap();
+        let _lease = d.pool.reserve(None, &[], 1).unwrap();
+        let cancel = CancellationToken::new();
+        let signal = cancel.clone();
+        let stopping = CancellationToken::new();
+        d.service.lock().await.server = Some(Server {
+            stop: stopping.clone(),
+            cancel,
+            renewal: None,
+            task: tauri::async_runtime::spawn(async move {
+                signal.cancelled().await;
+                Ok(())
+            }),
+        });
+        let forced = async {
+            stopping.cancelled().await;
+            d.stop(true).await
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::try_join!(d.stop(false), forced)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(d.draining.lock().unwrap().is_none());
     }
     #[tokio::test]
     async fn stalled_shutdown_without_leases_is_bounded() {

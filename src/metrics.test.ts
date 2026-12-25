@@ -38,3 +38,7 @@ test("rolling minutes use exact boundaries", () => {
   expect(buckets([[1, 2, 181]], 120000, 2, true)).toEqual([91, 0]);
   expect(b).toEqual([2, 1]);
 });
+
+test("total never returns an unsafe integer across groups", () => {
+  expect(total([4896262715160000, 4896262715160000])).toBeNull();
+});

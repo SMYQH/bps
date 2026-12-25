@@ -3,6 +3,8 @@ fn account(id: &str, w: i32) -> Route {
     Route {
         id: id.into(),
         token: id.into(),
+        identity: None,
+        refresh_key: None,
         weight: w,
         expires: None,
     }
@@ -137,4 +139,21 @@ fn model_constraints() {
     let p = pool();
     assert_eq!(p.reserve(None, &["b".into()], 4).unwrap().id, "b");
     assert_eq!(p.reserve(None, &["missing".into()], 4).err(), Some(503));
+}
+
+#[test]
+fn reimport_preserves_capacity_and_cooldown() {
+    let pool = pool();
+    let lease = pool.reserve(None, &["a".into()], 1).unwrap();
+    pool.replace(vec![]);
+    pool.replace(vec![Route {
+        id: "new".into(),
+        ..account("a", 1)
+    }]);
+    assert_eq!(pool.status()["new"].0, 1);
+    assert_eq!(pool.reserve(None, &[], 1).err(), Some(429));
+    lease.cool(60);
+    drop(lease);
+    assert_eq!(pool.reserve(None, &[], 1).err(), Some(429));
+    assert!(pool.status()["new"].1 > 0);
 }

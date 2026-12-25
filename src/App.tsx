@@ -36,6 +36,7 @@ function App() {
     [update, setUpdate] = useState<string | null>(null);
   const [pending, ask] = useState(""),
     [working, busy] = useState(false),
+    [draining, setDraining] = useState(false),
     [checking, check] = useState(false);
   const timer = useRef<number>(0);
   const lang = locale(s?.config.language ?? "system", navigator.language);
@@ -58,7 +59,16 @@ function App() {
         : t("Operation failed", "操作失败") + " · " + k.slice(0, 90),
     );
   };
-  const refresh = async () => status(await invoke<Status>("get_status"));
+  const requested = useRef(0);
+  const applied = useRef(0);
+  const refresh = async () => {
+    const sequence = ++requested.current;
+    const next = await invoke<Status>("get_status");
+    if (sequence > applied.current) {
+      applied.current = sequence;
+      status(next);
+    }
+  };
   const modal = useRef<HTMLDialogElement>(null);
   const run: PageProps["run"] = async (name, args = {}, msg) => {
     try {
@@ -134,6 +144,22 @@ function App() {
       dialog.querySelector<HTMLButtonElement>("[data-cancel]")?.focus();
     } else dialog.close();
   }, [pending, working, !!s]);
+  useEffect(() => {
+    if (!working) return;
+    let stale = false;
+    const timer = window.setInterval(() => {
+      void invoke<boolean>("drain_status", { abort: false })
+        .then((value) => {
+          if (!stale) setDraining(value);
+        })
+        .catch(latest.current.error);
+    }, 500);
+    return () => {
+      stale = true;
+      clearInterval(timer);
+      setDraining(false);
+    };
+  }, [working]);
   async function action(name: string, force?: boolean) {
     if (!name || (name === "update" && !update)) return;
     if (
@@ -269,36 +295,36 @@ function App() {
           {(page === 2 || page === 3) && (
             <History key={page} {...props} usage={page === 3} />
           )}
-          {page === 4 && <Models {...props} />}
+          <div hidden={page !== 4}>
+            <Models {...props} />
+          </div>
           <div hidden={page !== 5}>
             <Playground {...props} />
           </div>
           {page === 6 && <Integrations {...props} />}
-          {page === 7 && (
-            <>
-              <Settings {...props} />
-              <section className="line spread">
-                <div>
-                  <h2>Smarter GPT · {s.version}</h2>
-                  <p>
-                    {s.portable
-                      ? t(
-                          "Portable builds prompt for downloads.",
-                          "便携版提示下载更新。",
-                        )
-                      : t(
-                          "Installed builds verify downloads before running the installer.",
-                          "安装版在启动安装程序前校验下载文件。",
-                        )}
-                  </p>
-                </div>
-                <Button disabled={checking} onClick={() => updates(true)}>
-                  <RefreshCw className={checking ? "animate-spin" : ""} />
-                  {t("Check updates", "检查更新")}
-                </Button>
-              </section>
-            </>
-          )}
+          <div hidden={page !== 7}>
+            <Settings {...props} />
+            <section className="line spread">
+              <div>
+                <h2>Smarter GPT · {s.version}</h2>
+                <p>
+                  {s.portable
+                    ? t(
+                        "Portable builds prompt for downloads.",
+                        "便携版提示下载更新。",
+                      )
+                    : t(
+                        "Installed builds verify downloads before running the installer.",
+                        "安装版在启动安装程序前校验下载文件。",
+                      )}
+                </p>
+              </div>
+              <Button disabled={checking} onClick={() => updates(true)}>
+                <RefreshCw className={checking ? "animate-spin" : ""} />
+                {t("Check updates", "检查更新")}
+              </Button>
+            </section>
+          </div>
         </article>
       </main>
       {message && (
@@ -335,6 +361,16 @@ function App() {
                     ? t("Exit Smarter GPT?", "退出 Smarter GPT？")
                     : t("Stop proxy?", "停止代理？")}
           </h2>
+          {working && draining && (
+            <Button
+              variant="destructive"
+              onClick={() =>
+                void invoke("drain_status", { abort: true }).catch(error)
+              }
+            >
+              {t("Abort requests and continue", "终止请求并继续")}
+            </Button>
+          )}
           {!working && (
             <>
               <p>
@@ -348,10 +384,20 @@ function App() {
                         "Requests are in progress. Cancelled requests may still incur usage.",
                         "请求正在进行。取消后仍可能产生用量。",
                       )
-                    : t(
-                        "The proxy will stop before installation.",
-                        "安装前将停止代理。",
-                      )}
+                    : pending === "update"
+                      ? t(
+                          "The proxy will stop before installation.",
+                          "安装前将停止代理。",
+                        )
+                      : pending === "quit"
+                        ? t(
+                            "No active requests. Continue to exit.",
+                            "已无在途请求。继续将退出应用。",
+                          )
+                        : t(
+                            "No active requests. Continue to stop the proxy.",
+                            "已无在途请求。继续将停止代理。",
+                          )}
               </p>
               <div className="line wrap">
                 <Button

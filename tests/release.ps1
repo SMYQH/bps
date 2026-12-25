@@ -41,12 +41,27 @@ $root = Join-Path $PSScriptRoot $(if ($TestSigning) { "../target/signing-test" }
 $zip = Join-Path $root "Smarter-GPT-x64-portable.zip"
 $installer = Join-Path $root "Smarter-GPT-x64-setup.exe"
 if (!(Test-Path $zip) -or !(Test-Path $installer)) { throw "Missing Windows artifacts" }
+$version = (Get-Content -Raw (Join-Path $PSScriptRoot '../src-tauri/tauri.conf.json') | ConvertFrom-Json).version
+if ($env:GITHUB_REF_TYPE -eq 'tag') {
+    if ($env:GITHUB_REF_NAME -cnotmatch '^v(.+)$') { throw 'Missing release version' }
+    $version = $Matches[1]
+}
+$exe = Join-Path $PSScriptRoot '../target/release/smarter-gpt.exe'
+foreach ($binary in @($installer, $exe)) {
+    if ((Get-Item -LiteralPath $binary).VersionInfo.ProductVersion -cne $version) {
+        throw "Expected version $version in $binary"
+    }
+}
 $archive = [IO.Compression.ZipFile]::OpenRead($zip)
 try {
     $names = $archive.Entries.FullName | Sort-Object
     $expected = 'portable.flag,Smarter GPT.exe'
     if (Test-Path (Join-Path $PSScriptRoot '../target/release/WebView2Loader.dll')) { $expected += ',WebView2Loader.dll' }
     if (($names -join ',') -cne $expected) { throw "Unexpected portable content" }
+    $flag = [IO.StreamReader]::new($archive.GetEntry('portable.flag').Open())
+    try {
+        if ($flag.ReadToEnd().Trim() -cne $version) { throw "Unexpected portable version" }
+    } finally { $flag.Dispose() }
     $buffer = [IO.MemoryStream]::new()
     $archive.GetEntry('Smarter GPT.exe').Open().CopyTo($buffer)
     $reader = [IO.BinaryReader]::new($buffer)
@@ -70,9 +85,14 @@ if (($TestSigning -and !(Test-Path -LiteralPath $manifest)) -or
 if (Test-Path -LiteralPath $manifest) {
     $feed = Get-Content -Raw -LiteralPath $manifest | ConvertFrom-Json
     $platform = $feed.platforms.'windows-x86_64'
-    if (!$platform.signature -or $platform.signature -cne (Get-Content -LiteralPath $signature -Raw).Trim() -or
+    if ($feed.version -cne $version -or !$platform.signature -or $platform.signature -cne (Get-Content -LiteralPath $signature -Raw).Trim() -or
         $platform.url -cne "https://github.com/SMYQH/bps/releases/download/v$($feed.version)/Smarter-GPT-x64-setup.exe") {
         throw 'Invalid Windows updater metadata'
     }
+    Push-Location (Join-Path $PSScriptRoot '..')
+    try {
+        cargo run --locked --quiet -p smarter-gpt --example verify_update -- $installer $signature
+        if ($LASTEXITCODE) { throw 'Invalid installer signature' }
+    } finally { Pop-Location }
 }
 Write-Output 'Portable AMD64, application manifest, updater metadata and artifact allowlist passed.'

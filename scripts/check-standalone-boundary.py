@@ -16,7 +16,7 @@ SCRIPTS = {"check-standalone-boundary.py", "package-windows.ps1"}
 DESKTOP = {
     "src-tauri/tauri.conf.json", "src-tauri/build.rs", "src-tauri/Cargo.toml", "src-tauri/app.manifest",
     "src-tauri/capabilities/main.json", "src-tauri/icons/icon.ico",
-    "src-tauri/installer-hooks.nsh",
+    "src-tauri/installer-hooks.nsh", "src-tauri/examples/verify_update.rs",
     "src-tauri/migrations/001_init.sql", "src-tauri/migrations/002_cached_input.sql", "crates/bridge/Cargo.toml",
     "src/mark.svg", "tests/release.ps1", "tests/codex_probe.py",
     "tests/fixtures/integration-notes.md",
